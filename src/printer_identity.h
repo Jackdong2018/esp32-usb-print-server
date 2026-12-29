@@ -40,3 +40,6 @@ bool        printerIdSupportsDuplex();
 const char *printerIdDuplexEvidence();  // 判定依据，给 Web 显示
 // 是否能接受 PJL 作业控制指令（只有这类机器才能把 IPP sides 翻成 PJL 双面命令）
 bool        printerIdSupportsPjl();
+// 慢速设备判定：针式/字符型打印语言（ESC/P、ESC/POS、XPP/XL、ZPL、TSPL、CPCL、EPL）。
+// 这类机器 bulk OUT 长期 NAK，usb_printer 会据此改用小块 + 长超时（见 config.h）。
+bool        printerIdIsSlowDevice();

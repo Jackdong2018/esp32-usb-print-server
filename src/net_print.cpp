@@ -1,5 +1,6 @@
 #include "net_print.h"
 #include "config.h"
+#include "printer_identity.h"
 #include "sysmon.h"
 #include "usb_printer.h"
 #include "spool.h"
@@ -82,7 +83,7 @@ void requestSpoolReset() {
   for (;;) {
     if (flag(s_resetDone)) return;
     sysMonFeed();
-    if (millis() - t0 > USB_XFER_TIMEOUT_MS + 5000UL) {
+    if (millis() - t0 > usbPrinterTimeoutMs() + 5000UL) {
       sysMonRequestRestart("spool reset timeout");
     }
     vTaskDelay(pdMS_TO_TICKS(1));
@@ -136,7 +137,7 @@ void spoolWriterTask(void *) {
     bool submitFailed = false;
     while (usbPrinterRoom() > 0) {
       uint8_t *p = nullptr;
-      const size_t n = spoolReadAcquireFrom(s_inflight, USB_XFER_SIZE, &p);
+      const size_t n = spoolReadAcquireFrom(s_inflight, usbPrinterChunkMax(), &p);
       if (!n) break;
       if (!usbPrinterSubmit(p, n)) { submitFailed = true; break; }
       s_crcOut.update(p, n);                 // 内容校验：送出去什么算什么
@@ -208,6 +209,12 @@ bool netPrintRunJob(JobReadFn readFn, void *ctx, const char *tag,
     setMsg("打印机未就绪，已拒绝打印作业");
     return false;
   }
+
+  // 按设备语言切换 USB 传输参数：
+  //   页式机（PCL/PS/PDF/URF）→ 16KB 块 / 8s 超时；
+  //   针式/字符机（ESC/P、XPP/XL、ZPL…）→ 4KB 块 / 45s 超时。
+  // 针式机机械打印、缓冲小，bulk OUT 长时间 NAK 是正常的，8s 超时会把它误判成卡死。
+  usbPrinterSetSlowMode(printerIdIsSlowDevice());
 
   requestSpoolReset();               // 作业开始：清 spool
   s_crcIn = Adler32{};  s_crcOut = Adler32{};
@@ -439,7 +446,7 @@ bool netPrintRunJob(JobReadFn readFn, void *ctx, const char *tag,
     const uint32_t t0 = millis();
     while (!flag(s_jobDrained)) {          // 等消费者退出当前搬运（最长 35s，期间喂狗）
       sysMonFeed();
-      if (millis() - t0 > USB_XFER_TIMEOUT_MS + 5000UL) {
+      if (millis() - t0 > usbPrinterTimeoutMs() + 5000UL) {
         sysMonRequestRestart("job drain timeout");
         break;
       }
@@ -510,6 +517,15 @@ bool netPrintRunJob(JobReadFn readFn, void *ctx, const char *tag,
   s_st.lastAborted = !ok;
   strlcpy(s_st.lastWhy, why, sizeof(s_st.lastWhy));
   s_st.lastAtSec = millis() / 1000;
+  // 把 CRC 结果一并暴露给网页：打完一页就能立刻判断「本机有没有动过字节」，
+  // 不必再开串口看日志。
+  s_st.lastCrcIn      = s_crcIn.value();
+  s_st.lastCrcOut     = s_crcOut.value();
+  s_st.lastCrcInBytes = s_crcInBytes;
+  s_st.lastCrcOutBytes = s_crcOutBytes;
+  s_st.lastCrcSet     = (s_crcOutBytes > 0);
+  s_st.lastCrcMatch   = (s_st.lastCrcIn == s_st.lastCrcOut &&
+                         s_st.lastCrcInBytes == s_st.lastCrcOutBytes);
   portEXIT_CRITICAL(&s_mux);
 
   char m[160], num[24];
@@ -556,6 +572,12 @@ LastJobInfo netPrintLastJob() {
   j.aborted = s_st.lastAborted;
   strlcpy(j.why, s_st.lastWhy, sizeof(j.why));
   j.atSec = s_st.lastAtSec;
+  j.crcIn = s_st.lastCrcIn;
+  j.crcOut = s_st.lastCrcOut;
+  j.crcInBytes = s_st.lastCrcInBytes;
+  j.crcOutBytes = s_st.lastCrcOutBytes;
+  j.crcSet = s_st.lastCrcSet;
+  j.crcMatch = s_st.lastCrcMatch;
   portEXIT_CRITICAL(&s_mux);
   return j;
 }

@@ -8,7 +8,7 @@
 // 日志分级（FWLOGD / FWLOGI / FWLOGE）——所有 .cpp 都包含本头文件，统一在此引入
 #include "log.h"
 
-#define FW_VERSION              "1.5.1"   // 双版本固件：release 去除观测点 / debug 全量日志
+#define FW_VERSION              "1.5.5"   // 双版本固件：release 去除观测点 / debug 全量日志
 #define FW_HOSTNAME             "printserver"   // mDNS: http://printserver.local
 
 // --- AP 直连热点（配网完成后自动关闭，掉线 3 分钟重开）----------------------
@@ -60,6 +60,13 @@
 #define USB_XFER_SIZE           (16UL * 1024UL)
 #define USB_XFER_SLOTS          2
 #define USB_XFER_TIMEOUT_MS     8000
+// 慢速设备（针式/字符打印机：ESC/P、XPP/XL、ZPL…）专用参数：
+//   针式机靠机械走针，USB 缓冲小，bulk OUT 会被长时间 NAK（DPK700 + 爱普生 1600K
+//   驱动实测约 3.5KB/s）。16KB 一块 + 8s 超时必然误判成「USB 卡死」→ 复位端点 →
+//   作业失败 → 打印后台整份重发。改为 4KB 一块（约 1 秒落地）+ 45s 超时：
+//   既不会误杀正常打印，真死机也能在 45 秒内发现。
+#define USB_SLOW_XFER_SIZE      (4UL * 1024UL)
+#define USB_SLOW_TIMEOUT_MS     45000
 #define NET_READ_CHUNK          (8UL * 1024UL)  // 每次从 socket 读 8KB（贴近 lwIP 窗口）
 #define CLIENT_IDLE_TIMEOUT_MS  60000           // 60s 无新数据即按完成/中止收尾
 #define BACKPRESSURE_STALL_MS   120000UL        // 背压连续不恢复这么久 = 消费端卡死
