@@ -3,6 +3,12 @@
 #include "usb_printer.h"
 #include "wifi_manager.h"
 #include "spool.h"
+#include "net_cfg.h"
+#include "auth_manager.h"
+#include "printer_cfg.h"
+#include "net_print.h"
+#include "test_page.h"
+#include "captive_portal.h"
 
 #include <Arduino.h>
 #include <Preferences.h>
@@ -40,6 +46,20 @@ void psramGuardService() {
   static bool     crit = false;
   static uint32_t critSince = 0;
   static uint32_t lastLog = 0;
+
+  const size_t totalPs = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+  // 无 PSRAM / PSRAM 未启用的板型（如 ESP32-S3 N8R2、esp32s3usbotg 默认构建）：
+  // free 恒为 0，若把它当「耗尽」就会每 20s 受控重启一次、永远无法完成配网。
+  // spoolBegin() 此时已自动回退内部 RAM 单块 + 滞回背压，守护应直接跳过。
+  static bool noPsramReported = false;
+  if (totalPs < SPOOL_PSRAM_RESERVE) {
+    if (!noPsramReported) {
+      noPsramReported = true;
+      FWLOGI("[guard] 无可用 PSRAM（total %u B），跳过红线守护，spool 使用内部 RAM\n",
+             (unsigned)totalPs);
+    }
+    return;
+  }
 
   const size_t freePs  = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
   const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
@@ -113,15 +133,137 @@ const char *reasonName(esp_reset_reason_t r) {
   }
 }
 
-void ledService() {
+// 状态 LED：支持普通 GPIO 与 WS2812 RGB，Web 可切换模式。
+// 优先级：恢复出厂 > 故障/缺纸 > 打印中 > USB 未就绪 > Wi-Fi 未连 > 就绪
+enum LedState {
+  LED_FACTORY = 0,
+  LED_FAULT,
+  LED_PRINTING,
+  LED_NO_USB,
+  LED_NO_WIFI,
+  LED_READY
+};
+
+#if HAS_NEOPIXEL
+#include <Adafruit_NeoPixel.h>
+Adafruit_NeoPixel ws2812(1, STATUS_LED_PIN, NEO_GRB + NEO_KHZ800);
+void ws2812NeedsRefresh(uint32_t rgb) {
+  static uint32_t lastRgb = 0xFFFFFFFF;
+  if (rgb == lastRgb) return;
+  lastRgb = rgb;
+  ws2812.setPixelColor(0, ws2812.Color((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF));
+  ws2812.show();
+}
+#else
+void ws2812NeedsRefresh(uint32_t) {
+  static bool warned = false;
+  if (!warned) {
+    warned = true;
+    FWLOGE_LN("[led] 当前构建未启用 WS2812 驱动，已回退普通 GPIO");
+  }
+}
+#endif
+
+// BOOT 键双功能（在 monitorTask 里轮询，绝不阻塞，也不在中断里操作 NVS）：
+//   · 短按（<1.5s 松手）→ 打印本地测试页：无需 Wi-Fi、无需登录、无需手机/电脑，
+//     产线和现场插上打印机后按一下即可验证 USB 链路与出纸。
+//   · 长按（1s 起 LED 快闪提示，满 5s）→ 清除全部产品配置并重启进入首次配网。
+bool factoryHoldService() {
+  static uint32_t holdSince = 0;
+  static bool sawPress = false;
+  // 关键保护：CH343/USB-UART 打开串口时 DTR/RTS 常会把 BOOT 线拉低，
+  // 若开机阶段直接把它当成「用户长按」，串口监视器一打开就会反复恢复出厂。
+  // 必须先至少观测到一次 HIGH（按键释放态）才武装按键检测。
+  static bool armed = false;
+  const bool pressed = (digitalRead(BOOT_PIN) == LOW);
+  if (!pressed) {
+    if (armed && sawPress && holdSince && (millis() - holdSince) < TEST_SHORT_PRESS_MS) {
+      if (testPageRequest()) {
+        FWLOGI_LN("[test] BOOT 短按：已提交本地测试页（无需配网/登录）");
+      } else {
+        FWLOGE_LN("[test] BOOT 短按：测试页未提交（打印机忙/缺纸/未就绪）");
+      }
+    }
+    holdSince = 0;
+    sawPress = false;
+    armed = true;
+    return false;
+  }
+  if (!armed) return false;        // 开机期间被串口 DTR/RTS 拉低：忽略，绝不误清配置
+  if (!holdSince) {
+    holdSince = millis();
+    sawPress = true;
+    FWLOGI_LN("[factory] 检测到 BOOT 按住：短按松手打印测试页，按满 5 秒恢复出厂");
+  }
+  const uint32_t held = millis() - holdSince;
+  if (held >= FACTORY_HOLD_MS) {
+    holdSince = 0;
+    sawPress = false;      // 已触发恢复出厂，松手时不可再走短按分支
+    netPrintAbort();
+    cfgFactoryReset();
+    netCfgFactoryReset();
+    authFactoryReset();
+    wifiManagerForget();
+    FWLOGE_LN("[factory] 已清除全部配置，正在重启进入首次配网…");
+    sysMonRequestRestart("factory reset");
+    return true;
+  }
+  return held >= 1000;
+}
+
+void ledService(bool factoryHolding) {
 #if STATUS_LED_PIN >= 0
+  const int mode = netCfgLedMode();
+  if (mode == 0) {                       // 关闭
+    digitalWrite(STATUS_LED_PIN, LOW);
+    return;
+  }
+  const UsbPrinterStatus u = usbPrinterStatus();
+  const WifiStatus w = wifiManagerStatus();
+  LedState st;
+  if (factoryHolding) st = LED_FACTORY;
+  else if (u.fault || u.paperEmpty) st = LED_FAULT;
+  else if (netPrintBusy()) st = LED_PRINTING;
+  else if (!u.connected) st = LED_NO_USB;
+  else if (!w.staConnected) st = LED_NO_WIFI;
+  else st = LED_READY;
+
+  if (mode == 2 && HAS_NEOPIXEL) {       // WS2812 RGB
+    static uint32_t lastOn = 0;
+    static bool lit = false;
+    uint32_t rgb = 0;
+    uint32_t period = 1000;
+    switch (st) {
+      case LED_FACTORY:  rgb = 0xFFFFFF; period = 100; break;
+      case LED_FAULT:    rgb = 0xFF0000; period = 200; break;
+      case LED_PRINTING: rgb = 0x0000FF; period = 150; break;
+      case LED_NO_USB:   rgb = 0x8000FF; period = 300; break;
+      case LED_NO_WIFI:  rgb = 0xFFFF00; period = 800; break;
+      default:           rgb = 0x00FF00; period = 0; break;
+    }
+    if (!period) { ws2812NeedsRefresh(rgb); return; }
+    if (millis() - lastOn >= period) {
+      lastOn = millis();
+      lit = !lit;
+      ws2812NeedsRefresh(lit ? rgb : 0);
+    }
+    return;
+  }
+
   static uint32_t last = 0;
   static bool on = false;
-  uint32_t period = 1000;
-  if (!usbPrinterReady()) period = 200;
-  else if (!wifiManagerStatus().staConnected) period = 1000;
-  else {
-    digitalWrite(STATUS_LED_PIN, HIGH);   // 一切正常: 常亮
+  uint32_t period = 0;
+  switch (st) {
+    case LED_FACTORY:  period = 80;  break;
+    case LED_FAULT:    period = 160; break;
+    case LED_PRINTING: period = 120; break;
+    case LED_NO_USB:   period = 250; break;
+    case LED_NO_WIFI:  period = 1000; break;
+    default: period = 0; break;
+  }
+  if (!period) {
+    digitalWrite(STATUS_LED_PIN, HIGH);  // 一切正常：常亮
+    on = false;
     return;
   }
   if (millis() - last >= period) {
@@ -190,7 +332,9 @@ void monitorTask(void *) {
   for (;;) {
     sysMonFeed();
     wifiManagerService();
-    ledService();
+    captivePortalService();       // 首次配网强制门户 DNS（仅 AP 阶段）
+    const bool factoryHolding = factoryHoldService();
+    ledService(factoryHolding);
     psramGuardService();          // 守住给 Wi-Fi/LwIP 的 PSRAM 红线
 #if ENABLE_SERIAL_DEBUG_CMDS
     serialCmdService();           // 串口诊断命令（含看门狗自测）
@@ -263,9 +407,13 @@ void sysMonInit() {
 }
 
 void sysMonBegin() {
+  pinMode(BOOT_PIN, INPUT);              // BOOT  strapping 脚，外部已有上拉，绝不开 OUTPUT
 #if STATUS_LED_PIN >= 0
   pinMode(STATUS_LED_PIN, OUTPUT);
   digitalWrite(STATUS_LED_PIN, LOW);
+#if HAS_NEOPIXEL
+  ws2812.begin();
+#endif
 #endif
   // 监控任务固定在 CORE_USB：它是「守夜人」，不该和 Wi-Fi/LwIP 抢核 0
   if (xTaskCreatePinnedToCore(monitorTask, "sysmon", 4096, nullptr, 2, nullptr,

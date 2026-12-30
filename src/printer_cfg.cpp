@@ -114,6 +114,14 @@ void cfgBegin() {
                 s_pjl ? "开" : "关");
 }
 
+void cfgFactoryReset() {
+  Preferences p;
+  if (p.begin(NVS_NS, false)) { p.clear(); p.end(); }
+  s_mode = DUPLEX_DEFAULT_MODE;
+  s_pjl  = (PJL_DUPLEX_DEFAULT != 0);
+  s_txtDirty = true;
+}
+
 void cfgService() {
   // 被动 mDNS 每次应答都实时读 cfgDuplexEnabled()，不需要刷新缓存
   if (s_txtDirty) s_txtDirty = false;

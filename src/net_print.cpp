@@ -1,8 +1,10 @@
 #include "net_print.h"
 #include "config.h"
+#include "device_quirks.h"
 #include "sysmon.h"
 #include "usb_printer.h"
 #include "spool.h"
+#include "supply_monitor.h"
 
 #include <Arduino.h>
 
@@ -314,7 +316,7 @@ bool netPrintRunJob(JobReadFn readFn, void *ctx, const char *tag,
 
     bool gotData = false;
     if (!flag(s_jobEof) && canRecv) {
-      if (PDL_SIGNATURE_GATE && sigDecision == 0) {
+      if (deviceQuirksPdlGate() && sigDecision == 0) {
         // 探针阶段：先攒够签名再放行
         const int n = readFn(ctx, probeBuf + probeLen, PDL_PROBE_BYTES - probeLen);
         if (n > 0) {
@@ -387,7 +389,7 @@ bool netPrintRunJob(JobReadFn readFn, void *ctx, const char *tag,
       // 绝不能判失败：RST 会让打印队列重发，造成整份文档重复打印。
       if (!flag(s_jobEof) && millis() - last >= CLIENT_IDLE_TIMEOUT_MS) {
         if (total == 0) { ok = false; why = "空作业超时"; break; }
-        if (PDL_SIGNATURE_GATE && sigDecision == 0) {
+        if (deviceQuirksPdlGate() && sigDecision == 0) {
           // 探针期内客户端停止发送：签名永远悬而未决。这些字节既不能送 USB
           //（没认出语言），也不能回「接收成功」（客户端会以为打完了）。
           ok = false;
@@ -452,7 +454,7 @@ bool netPrintRunJob(JobReadFn readFn, void *ctx, const char *tag,
     // 绝不能追加 FF(0x0C)：UEL 之后页缓冲已空，FF 会强制走纸吐出一张空白页
     // —— 这正是「每次打印都多一张白纸」的根因（v1.4.4 修）。
     static const uint8_t kTail[] = {0x1B, '%', '-', '1', '2', '3', '4', '5', 'X'};
-    if (JOB_TAIL_UEL) {
+    if (deviceQuirksTailUel()) {
       setFlag(s_jobDrained, false);            // 还要再送这几字节，先清掉完成标志
       size_t wrote = 0;
       const uint32_t t0 = millis();
@@ -511,6 +513,8 @@ bool netPrintRunJob(JobReadFn readFn, void *ctx, const char *tag,
   strlcpy(s_st.lastWhy, why, sizeof(s_st.lastWhy));
   s_st.lastAtSec = millis() / 1000;
   portEXIT_CRITICAL(&s_mux);
+  // 耗材估算含 NVS 写入，必须在临界区外执行
+  if (ok) supplyOnJob((uint32_t)(total > 0xFFFFFFFFULL ? 0xFFFFFFFFULL : total));
 
   char m[160], num[24];
   snprintf(num, sizeof(num), "%lu", (unsigned long)total);

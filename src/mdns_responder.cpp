@@ -2,6 +2,7 @@
 #include "config.h"
 #include "printer_cfg.h"
 #include "printer_identity.h"
+#include "net_cfg.h"
 #include "sysmon.h"
 
 #include <Arduino.h>
@@ -35,7 +36,7 @@ constexpr uint16_t C_IN    = 1;
 constexpr uint32_t TTL     = 4500;              // 75 分钟，减少客户端重复查询
 constexpr size_t   kOutMax = 1400;              // 保守取值，绝不触发 IP 分片
 
-const char *const kHost     = FW_HOSTNAME ".local";
+char g_hostLocal[48]        = FW_HOSTNAME ".local";
 const char *const kEnumName = "_services._dns-sd._udp.local";
 const char *const kIppType  = "_ipp._tcp.local";
 const char *const kRawType  = "_pdl-datastream._tcp.local";
@@ -51,6 +52,7 @@ char g_lastName[40] = "";
 uint8_t g_mac[6]    = {0};
 
 void refreshInstanceNames() {
+  snprintf(g_hostLocal, sizeof(g_hostLocal), "%s.local", netCfgHostname());
   const char *name = printerIdName();
   bool changed = (strcmp(g_lastName, name) != 0);
   if (!changed && g_ippInst[0]) return;
@@ -177,7 +179,9 @@ size_t buildTxt(uint8_t *out, size_t cap) {
   add("duplex", duplex ? "T" : "F");
   add("color", printerIdSupportsColor() ? "T" : "F");
   add("note", "ESP32-S3 USB print bridge");
-  add("adminurl", "http://" FW_HOSTNAME ".local/");
+  char adminUrl[96];
+  snprintf(adminUrl, sizeof(adminUrl), "http://%s.local/", netCfgHostname());
+  add("adminurl", adminUrl);
   add("priority", "50");
   add("product", product);
   add("UUID", g_uuid);
@@ -191,7 +195,7 @@ void buildSrv(uint8_t *out, size_t &n, uint16_t port) {
   out[n++] = 0; out[n++] = 0;         // weight
   out[n++] = (uint8_t)(port >> 8);
   out[n++] = (uint8_t)port;
-  n += putName(out + n, kHost);
+  n += putName(out + n, g_hostLocal);
 }
 
 bool ieq(const char *a, const char *b) { return strcasecmp(a, b) == 0; }
@@ -224,7 +228,7 @@ bool answerOne(Out &o, const char *qname, uint16_t qtype, uint16_t qclass) {
     rl = buildTxt(rd, sizeof(rd));
     o.rr(g_ippInst, T_TXT, true, rd, rl);
     const uint32_t ip = htonl(localIpv4());
-    o.rr(kHost, T_A, true, reinterpret_cast<const uint8_t *>(&ip), 4);
+    o.rr(g_hostLocal, T_A, true, reinterpret_cast<const uint8_t *>(&ip), 4);
     return true;
   }
   if (ieq(qname, kRawType) && (any || qtype == T_PTR)) {
@@ -235,7 +239,7 @@ bool answerOne(Out &o, const char *qname, uint16_t qtype, uint16_t qclass) {
     rl = buildTxt(rd, sizeof(rd));
     o.rr(g_rawInst, T_TXT, true, rd, rl);
     const uint32_t ip = htonl(localIpv4());
-    o.rr(kHost, T_A, true, reinterpret_cast<const uint8_t *>(&ip), 4);
+    o.rr(g_hostLocal, T_A, true, reinterpret_cast<const uint8_t *>(&ip), 4);
     return true;
   }
   if (ieq(qname, kHttpType) && (any || qtype == T_PTR)) {
@@ -249,7 +253,7 @@ bool answerOne(Out &o, const char *qname, uint16_t qtype, uint16_t qclass) {
     buildSrv(rd, rl, IPP_PORT);
     o.rr(g_ippInst, T_SRV, true, rd, rl);
     const uint32_t ip = htonl(localIpv4());
-    o.rr(kHost, T_A, true, reinterpret_cast<const uint8_t *>(&ip), 4);
+    o.rr(g_hostLocal, T_A, true, reinterpret_cast<const uint8_t *>(&ip), 4);
     return true;
   }
   if (ieq(qname, g_rawInst) && (any || qtype == T_SRV)) {
@@ -268,9 +272,9 @@ bool answerOne(Out &o, const char *qname, uint16_t qtype, uint16_t qclass) {
     o.rr(qname, T_TXT, true, rd, rl);
     return true;
   }
-  if (ieq(qname, kHost) && (any || qtype == T_A)) {
+  if (ieq(qname, g_hostLocal) && (any || qtype == T_A)) {
     const uint32_t ip = htonl(localIpv4());
-    o.rr(kHost, T_A, true, reinterpret_cast<const uint8_t *>(&ip), 4);
+    o.rr(g_hostLocal, T_A, true, reinterpret_cast<const uint8_t *>(&ip), 4);
     return true;
   }
   return false;
@@ -346,6 +350,57 @@ void handleQuery(const uint8_t *b, size_t len, const struct sockaddr_in *from,
   }
 }
 
+// 主动 announce：每 MDNS_ANNOUNCE_MS 向 224.0.0.251:5353 发一轮 unsolicited
+// 应答（qdcount=0，全部记录进 answer 段）。让刚接入的 Windows / iPhone 不必
+// 等自己发查询就能看到服务，也让主机名 / IP 变化后被局域网及时刷新。
+// 按 mDNS 规范拆成 3 条独立组播报文（每服务一条）：每条只带该服务的
+// PTR/SRV/TXT + 服务枚举 PTR + 主机 A，单包 < 1400 B，绝不触发 IP 分片。
+bool sendAnnounce() {
+  if (s_sock < 0 || !haveIpv4()) return false;
+  refreshInstanceNames();
+  const char *svc[3]  = {kIppType, kRawType, kHttpType};
+  const char *inst[3] = {g_ippInst, g_rawInst, g_httpInst};
+  const uint16_t port[3] = {IPP_PORT, PRINT_PORT, 80};
+  const uint32_t ip = htonl(localIpv4());
+  bool allOk = true;
+
+  for (int i = 0; i < 3; ++i) {
+    Out o;
+    o.u16(0);                                    // id
+    o.u16(0x8400);                               // QR + AA
+    o.u16(0);                                    // qdcount = 0（主动通告）
+    const size_t anPos = o.n;
+    o.u16(0);                                    // ancount 占位
+    o.u16(0);                                    // nscount
+    o.u16(0);                                    // arcount
+
+    uint8_t rd[512];
+    size_t rl = 0;
+    uint16_t an = 0;
+    rl = putName(rd, svc[i]);  o.rr(kEnumName, T_PTR, false, rd, rl); ++an;
+    rl = putName(rd, inst[i]); o.rr(svc[i], T_PTR, false, rd, rl); ++an;
+    buildSrv(rd, rl, port[i]); o.rr(inst[i], T_SRV, true, rd, rl); ++an;
+    rl = buildTxt(rd, sizeof(rd)); o.rr(inst[i], T_TXT, true, rd, rl); ++an;
+    o.rr(g_hostLocal, T_A, true, reinterpret_cast<const uint8_t *>(&ip), 4); ++an;
+    o.b[anPos] = (uint8_t)(an >> 8); o.b[anPos + 1] = (uint8_t)an;
+    if (o.over || o.n > kOutMax) {
+      FWLOGE("[mdns] announce %s 超长(%u B)，已丢弃\n", svc[i], (unsigned)o.n);
+      allOk = false;
+      continue;
+    }
+    struct sockaddr_in to = {};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(5353);
+    to.sin_addr.s_addr = inet_addr("224.0.0.251");
+    const ssize_t sent = sendto(s_sock, o.b, o.n, 0,
+                                reinterpret_cast<const struct sockaddr *>(&to), sizeof(to));
+    if (sent <= 0) allOk = false;
+    FWLOGD("[mdns] announce %s %u B / %u 条 / ret=%d\n",
+                  svc[i], (unsigned)o.n, (unsigned)an, (int)sent);
+  }
+  return allOk;
+}
+
 void mdnsTask(void *) {
   sysMonTaskRegister();
   for (;;) {
@@ -371,10 +426,12 @@ void mdnsTask(void *) {
       if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
         FWLOGE("[mdns] join 224.0.0.251 failed (errno=%d)\n", errno);
       }
+      int ttl = 255;
+      setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
       fcntl(fd, F_SETFL, O_NONBLOCK);
       s_sock = fd;
-      FWLOGI("[mdns] 被动应答已启动（%s / %s / %s，不主动广播）\n",
-                    kIppType, kRawType, kHttpType);
+      FWLOGI("[mdns] 应答 + 主动 announce（%lu ms）已启动：%s / %s / %s\n",
+                    (unsigned long)MDNS_ANNOUNCE_MS, kIppType, kRawType, kHttpType);
     }
 
     fd_set rfds;
@@ -382,7 +439,16 @@ void mdnsTask(void *) {
     FD_SET(s_sock, &rfds);
     struct timeval tv = {0, 200000};
     const int r = select(s_sock + 1, &rfds, nullptr, nullptr, &tv);
-    if (r <= 0) continue;
+    if (r <= 0) {
+      static uint32_t lastAnnounce = 0, lastTry = 0;
+      const uint32_t now = millis();
+      if ((!lastAnnounce || (uint32_t)(now - lastAnnounce) >= MDNS_ANNOUNCE_MS) &&
+          (uint32_t)(now - lastTry) >= 2000) {
+        lastTry = now;
+        if (sendAnnounce()) lastAnnounce = now;  // 成功发出才计时，失败 2s 后退避重试
+      }
+      continue;
+    }
 
     static uint8_t pkt[1200];
     struct sockaddr_in from = {};
@@ -401,12 +467,18 @@ void mdnsTask(void *) {
 
 }  // namespace
 
+const char *mdnsEndpointUuid() { return g_uuid; }
+
 void mdnsBegin() {
   esp_read_mac(g_mac, ESP_MAC_WIFI_STA);
+  // 严格 RFC4122 v4 的 8-4-4-4-12（共 32 位十六进制）：
+  // Windows WSDAPI 会校验 urn:uuid: 与 XAddrs 路径，长度或格式不合规直接丢弃设备。
   snprintf(g_uuid, sizeof(g_uuid),
-           "%02X%02X%02X%02X-%02X%02X-4%02X%02X-8%02X%02X-%02X%02X%02X%02X%02X%02X",
-           g_mac[0], g_mac[1], g_mac[2], g_mac[3], g_mac[4], g_mac[5],
+           "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
            g_mac[0], g_mac[1], g_mac[2], g_mac[3],
+           g_mac[4], g_mac[5],
+           (g_mac[0] & 0x0F) | 0x40, g_mac[1],
+           (g_mac[2] & 0x3F) | 0x80, g_mac[3],
            g_mac[0], g_mac[1], g_mac[2], g_mac[3], g_mac[4], g_mac[5]);
   refreshInstanceNames();   // 先用默认名；识别完成后 handleQuery 会自动更新
 

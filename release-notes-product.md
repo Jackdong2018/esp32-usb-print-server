@@ -1,0 +1,84 @@
+# 产品化分支发布说明（v1.5.1-product）
+
+本分支基于 [forchen86/esp32-usb-print-server](https://github.com/forchen86/esp32-usb-print-server)
+v1.5.1（MIT License，Copyright (c) 2026 forchen86）二次开发，目标是把 ESP32-S3 USB
+打印服务器做成可批量适配多机型的「傻瓜式」产品。上游 LICENSE 与 THIRD-PARTY-NOTICES.md
+一并保留。
+
+## 编译配置（务必一致，否则固件行为不同）
+
+最终固件用 Arduino CLI 1.6.1 + esp32:esp32@3.3.10 编译，板型选项：
+
+```
+esp32:esp32:esp32s3:USBMode=default,UploadMode=default,PartitionScheme=min_spiffs,FlashSize=16M,PSRAM=opi,DebugLevel=none
+```
+
+关键点：
+
+- `PSRAM=opi`：ESP32-S3 N16R8 的 8MB OPI PSRAM 必须启用。若用不带 PSRAM 选项的
+  板型（如 `esp32s3usbotg`），Wi-Fi/LwIP 会挤爆 327KB 内部 RAM 并反复重启。
+- `PartitionScheme=min_spiffs`：两个 1.9MB app 槽，WebOTA 才有备用分区。
+- `FlashSize=16M`：与 N16R8 的 16MB Flash 一致。
+- `src/config.h` 里 `BOOT_PIN=0`、`STATUS_LED_PIN=48`、`HAS_NEOPIXEL=0`。
+
+可复现构建脚本：`scripts/build_arduino_cli.sh`。PlatformIO 用户也可直接用
+`platformio.ini`（`board = esp32-s3-devkitc1-n16r8`，已启用 OPI PSRAM），但需自行
+确认分区表为双 OTA 槽。
+
+## 固件文件
+
+位于 `firmware/release/`，校验值见 `SHA256SUMS-product.txt`：
+
+| 文件 | 用途 |
+| --- | --- |
+| `PrintSrvQuirks-v1.5.1-product.bin` | app 镜像，1,142,768 B，刷 `0x10000` |
+| `PrintSrvQuirks-v1.5.1-product.bootloader.bin` | bootloader，刷 `0x0` |
+| `PrintSrvQuirks-v1.5.1-product.partitions.bin` | 双 OTA 分区表，刷 `0x8000` |
+
+首次刷入或换过分区表时三个都要刷；后续 OTA/升级只需 app 镜像。
+
+```
+esptool.exe --chip esp32s3 --port COM3 --baud 460800 write_flash ^
+  0x0 PrintSrvQuirks-v1.5.1-product.bootloader.bin ^
+  0x8000 PrintSrvQuirks-v1.5.1-product.partitions.bin ^
+  0x10000 PrintSrvQuirks-v1.5.1-product.bin
+```
+
+## 本分支包含的功能
+
+- **机型自适应**：`device_quirks` 机型表 + 按 IEEE 1284 Device ID 自动归类
+  （ESC/P 喷墨、PostScript、PCL 激光），分别决定 UEL/PJL、PDL 门卫、测试页语言与
+  耗材估算口径；未命中机型回退上游 v1.5.1 通用策略。
+- **Wi-Fi**：全信道扫描 + 按信号排序 + RSSI 门槛、BSSID 锁定、弱信号软漫游、
+  断线指数退避重连。
+- **傻瓜式配网**：连上开放热点自动弹配网页（UDP 53 DNS 劫持 + 系统探测 302）、
+  首次配网强制设置 ≥8 位管理员密码、Wi-Fi 密码留空沿用已存凭据。
+- **免配网测试页**：配网页「不配网先打印测试页」按钮，或短按 BOOT（<1.5s），
+  无需 Wi-Fi/登录；长按 BOOT 5s 恢复出厂，并有串口 DTR/RTS 防误触保护。
+- **管理功能**：Web 鉴权（salted SHA-256 + HttpOnly Cookie）、WebOTA、静态 IP /
+  `.local` 主机名 / mDNS 主动 announce、状态 LED、Web 测试页。
+- **耗材与用量**：累计作业/页数/字节 + CMYK 估算进度条，手动目视校准、
+  「刚加满墨」重置、清零统计；明确标注为估算值而非硬件读数。
+- **Windows 自动发现**：WSD/DPWS（UDP 3702 Probe/Resolve/Hello、DPWS 元数据、
+  WS-Print GetPrinterElements），只负责被发现与身份描述，打印仍走 RAW 9100。
+- **UX**：内联 SVG 打印机插画、渐变卡片、移动端适配、手机打印说明。
+
+## 实机验证（EPSON L1110，VID 04B8:00A8）
+
+- 大作业 `RAW9100 1,283,829 B / 14,975 ms ok`、`errors=0`；测试页 6 次连续
+  `CRC MATCH`、20 秒观察零重启零 PANIC。
+- 强制门户 DNS 答 `192.168.4.1`、门户探测 302、`/api/scan` 返回同 SSID 三节点、
+  首次配网门禁 403，均通过。
+- 修复的两处稳定性问题：① PSRAM 未启用导致内部堆耗尽与 20s 重启循环；
+  ② `test_page` 任务栈溢出导致 `xTaskRemoveFromEventList` PANIC。
+
+## 已知边界
+
+- 只有 EPSON L1110 做过端到端实机验证；其它机型是按 1284 字段自动降级，接入后
+  建议先打一张测试页并核对驱动。
+- L1110 为墨仓式，无硬件墨量传感器，WebUI 的墨量为用量估算，需目视校准。
+- 手机原生 AirPrint/Mopria 直连仍不支持 ESC/P-R，需要 Linux CUPS 渲染桥
+  （参考工作区 `tools/setup_airprint_bridge.sh`）；Android 可用 PrinterShare 直发 9100。
+- 上游已更新到 v1.5.5（慢速针式机传输优化、分析脚本等），本分支基于 v1.5.1；
+  后续合并上游时需处理 `config.h`、`net_print.cpp`、`printer_identity.cpp`、
+  `usb_printer.cpp`、`web_ui.cpp` 的重叠改动。

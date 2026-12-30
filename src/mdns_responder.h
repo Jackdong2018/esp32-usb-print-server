@@ -14,3 +14,5 @@
 void mdnsBegin();
 // 双面开关变化时刷新 TXT（duplex / URF），不重启 responder
 void mdnsSetDuplex(bool on);
+// 设备唯一 UUID（与 WSD 共用，保证 Windows 看到的设备身份稳定）
+const char *mdnsEndpointUuid();

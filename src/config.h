@@ -130,6 +130,14 @@
 #define PSRAM_CRIT_HOLD_MS      20000UL           // 持续临界这么久 → 受控重启
 #define PSRAM_MIN_LARGEST_BYTES (96UL * 1024UL)   // 最大连续块过小也算亚健康
 
+// --- Wi-Fi 选 AP 与软漫游（同 SSID 多节点）-----------------------------------
+// 同 SSID 存在多个 AP 时，Arduino 默认 WIFI_FAST_SCAN 扫到第一个匹配就停，
+// 经常连到信号最差的节点。改为全信道扫描 + 按信号排序 + RSSI 门槛；
+// 在线时若持续低于漫游阈值，主动重选更强节点（用户锁定 BSSID 时不漫游）。
+#define WIFI_SELECT_MIN_RSSI    (-80)           // 连接时可接受的最低 RSSI
+#define WIFI_ROAM_RSSI          (-75)           // 在线低于此值触发软漫游评估
+#define WIFI_ROAM_HOLD_MS       20000UL         // 持续弱信号这么久才重选
+
 // --- Wi-Fi 断线重连（指数退避）---------------------------------------------
 #define WIFI_RETRY_MIN_MS       2000
 #define WIFI_RETRY_MAX_MS       30000
@@ -146,4 +154,19 @@
 
 // --- 状态指示灯（可选）------------------------------------------------------
 // -1 = 关闭。常见板载灯: DevKitC-1 = GPIO48, SuperMini = GPIO8。
-#define STATUS_LED_PIN          (-1)
+// 运行期可在 Web 里切换 0=关闭 / 1=普通 GPIO / 2=WS2812 RGB，默认见下。
+#define STATUS_LED_PIN          48
+#define STATUS_LED_DEFAULT_MODE 1               // 0=关 1=普通GPIO 2=WS2812
+#define HAS_NEOPIXEL            0               // 装 Adafruit_NeoPixel 后改 1 才启用 WS2812
+
+// --- 产品化：管理鉴权 / OTA / 网络配置 / 恢复出厂 ----------------------------
+#define ADMIN_PASS_MIN_LEN      8               // 首次配网强制设置的管理密码最小长度
+#define ADMIN_SESSION_MAX       4               // 同时有效的登录会话数
+#define ADMIN_SESSION_TTL_MS    (24UL * 60UL * 60UL * 1000UL)
+#define ADMIN_FAIL_LOCK_COUNT   5               // 连续失败这么多次后临时锁定
+#define ADMIN_FAIL_LOCK_MS      30000UL
+#define BOOT_PIN                0               // BOOT 键（按下为低电平）
+#define FACTORY_HOLD_MS         5000UL          // 长按 BOOT 恢复出厂
+#define TEST_SHORT_PRESS_MS     1500UL          // 短按 BOOT 打印本地测试页（无需配网/登录）
+#define MDNS_ANNOUNCE_MS        60000UL         // mDNS 主动 announce 周期
+#define OTA_MAX_BYTES           (1220UL * 1024UL)  // app 分区 0x140000，留出余量

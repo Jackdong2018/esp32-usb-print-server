@@ -1,5 +1,6 @@
 #include "printer_identity.h"
 #include "config.h"
+#include "device_quirks.h"
 
 #include <Arduino.h>
 #include <ctype.h>
@@ -285,6 +286,27 @@ void detectDuplexAndPjl() {
               strstr(s_id.pdl, "pwg-raster") != nullptr);
 }
 
+// 机型表覆盖：仅在 quirk 明确指定时修改 1284 推导结果，其余机型保持原样。
+void applyQuirkOverrides() {
+  const DeviceQuirk &q = deviceQuirksCurrent();
+  if (q.pdlOverride && q.pdl && q.pdl[0]) {
+    strlcpy(s_id.pdl, q.pdl, sizeof(s_id.pdl));
+    strlcpy(s_id.defaultFmt, s_id.pdl, sizeof(s_id.defaultFmt));
+    if (char *comma = strchr(s_id.defaultFmt, ',')) *comma = '\0';
+    s_id.guessed = false;
+  }
+  if (q.pjlOverride) s_id.pjl = q.pjl;
+  if (q.colorOverride) s_id.color = q.color;
+  if (q.duplexOverride) {
+    s_id.duplex = q.duplex;
+    strlcpy(s_id.dupEvidence, "机型表强制指定", sizeof(s_id.dupEvidence));
+  }
+  if (q.pdlOverride || q.pjlOverride || q.colorOverride || q.duplexOverride) {
+    FWLOGI("[id] 机型表覆盖：PDL=%s PJL=%d 彩色=%d 双面=%d\n",
+                  s_id.pdl, (int)s_id.pjl, (int)s_id.color, (int)s_id.duplex);
+  }
+}
+
 void publishCommon() {
   // 对外发布的型号优先用 DES：HP 的 MDL 往往是系列名
   // （实测 MDL:HP LaserJet M203-M206），DES 才是具体销售型号
@@ -316,6 +338,9 @@ void publishCommon() {
     snprintf(s_id.deviceId, sizeof(s_id.deviceId),
              "MFG:%s;MDL:%s;CLS:PRINTER;DES:%s;", s_id.make, s_id.model, s_id.pubModel);
   }
+  // 未命中 VID/PID 表时，按刚读到的 1284 CMD/PDL 自动归类（同类新设备免改代码）
+  deviceQuirksAutoFromIdentity(s_id.commands, s_id.pdl, s_id.color);
+  applyQuirkOverrides();
 }
 
 }  // namespace

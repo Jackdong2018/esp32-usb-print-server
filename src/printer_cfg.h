@@ -31,5 +31,6 @@ void        cfgSetPjlDuplexEnabled(bool on);
 // AirPrint 的 URF 能力串。DM3 = 支持自动双面，DM1 = 仅单面；其余键固定。
 void cfgUrfString(bool duplex, char *out, size_t cap);
 
-void cfgBegin();      // 开机从 NVS 读取（必须在 wifiManagerBegin 之前）
-void cfgService();    // loop 里调用
+void cfgBegin();       // 开机从 NVS 读取（必须在 wifiManagerBegin 之前）
+void cfgFactoryReset();// 恢复出厂：清双面/PJL 配置
+void cfgService();     // loop 里调用

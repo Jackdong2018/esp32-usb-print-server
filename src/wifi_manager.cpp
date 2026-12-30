@@ -2,12 +2,15 @@
 #include "config.h"
 #include "mdns_responder.h"
 #include "printer_cfg.h"
+#include "net_cfg.h"
 #include "sysmon.h"
 
 #include <Arduino.h>
 #include <WiFi.h>
 #include <Preferences.h>
+#include <ctype.h>
 #include <esp_mac.h>
+#include <esp_wifi.h>
 
 namespace {
 // 所有共享状态由 s_mux 保护；WiFi.* 一律只在 monitorTask（或启动阶段）调用，
@@ -25,6 +28,10 @@ volatile bool g_apOn = true;       // AP 是否开着（配网成功后自动关
 uint32_t g_staUpSince = 0;         // STA 连续在线的起点（0 = 当前不在线）
 uint32_t g_staDownSince = 0;       // STA 掉线的起点（0 = 当前在线）
 int32_t  g_rssi = 0;
+char     g_bssid[18] = "";        // 当前已连接节点的 BSSID
+char     g_lockBssid[18] = "";    // 用户锁定节点（空 = 自动选信号最强）
+uint8_t  g_channel = 0;           // 当前信道
+uint32_t g_weakSince = 0;         // 弱信号持续时间起点（软漫游用）
 uint32_t g_lastAttempt = 0;
 uint32_t g_retry = WIFI_RETRY_MIN_MS;
 uint32_t g_fails = 0;
@@ -46,12 +53,41 @@ void setMsg(const char *s) {
   FWLOGD("[wifi] %s\n", s);
 }
 
+// 接受 "AA:BB:CC:DD:EE:FF" / "AABBCCDDEEFF" / 带 '-' 分隔，统一规范化输出
+bool parseBssid(const char *s, char out[18]) {
+  if (!s || !*s || !out) return false;
+  uint8_t mac[6] = {0};
+  size_t k = 0;
+  for (const char *p = s; *p; ++p) {
+    const unsigned char c = (unsigned char)*p;
+    if (c == ':' || c == '-' || c == ' ') continue;
+    if (!isxdigit(c) || k >= 12) return false;
+    const int v = (c >= '0' && c <= '9') ? (c - '0')
+                : ((c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10));
+    if ((k & 1) == 0) mac[k / 2] = (uint8_t)(v << 4);
+    else mac[k / 2] |= (uint8_t)v;
+    ++k;
+  }
+  if (k != 12) return false;
+  snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  return true;
+}
+
+bool bssidLocked() {
+  portENTER_CRITICAL(&s_mux);
+  const bool v = g_lockBssid[0] != '\0';
+  portEXIT_CRITICAL(&s_mux);
+  return v;
+}
+
 void attempt() {
-  char ssid[33], pass[64];
+  char ssid[33], pass[64], bssid[18];
   uint32_t fails, retry;
   portENTER_CRITICAL(&s_mux);
   strlcpy(ssid, g_ssid, sizeof(ssid));
   strlcpy(pass, g_pass, sizeof(pass));
+  strlcpy(bssid, g_lockBssid, sizeof(bssid));
   g_lastAttempt = millis();
   g_retry = min(g_retry * 2, (uint32_t)WIFI_RETRY_MAX_MS);
   ++g_fails;
@@ -60,9 +96,41 @@ void attempt() {
   portEXIT_CRITICAL(&s_mux);
 
   WiFi.disconnect(false, false);       // 只断 STA，不影响常开的 AP
-  WiFi.begin(ssid, pass);
-  FWLOGD("[wifi] connect #%lu -> %s (backoff %lu ms)\n",
-                (unsigned long)fails, ssid, (unsigned long)retry);
+
+  // 同 SSID 多节点时，Arduino 默认 WIFI_FAST_SCAN 扫到第一个匹配就停，
+  // 可能连到信号最差的 BSSID；改为全信道扫描 + 按信号强度排序 + RSSI 门槛。
+  wifi_config_t cfg = {};
+  strlcpy((char *)cfg.sta.ssid, ssid, sizeof(cfg.sta.ssid));
+  strlcpy((char *)cfg.sta.password, pass, sizeof(cfg.sta.password));
+  cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+  cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+  cfg.sta.threshold.rssi = WIFI_SELECT_MIN_RSSI;
+  cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
+  cfg.sta.bssid_set = 0;
+  if (bssid[0]) {
+    uint8_t mac[6] = {0};
+    // 已规范化为 XX:XX:...，直接解析十六进制对
+    const char *p = bssid;
+    for (int i = 0; i < 6; ++i) {
+      auto hex = [](char c) -> uint8_t {
+        return (uint8_t)((c >= '0' && c <= '9') ? (c - '0')
+                       : ((c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10)));
+      };
+      mac[i] = (uint8_t)((hex(p[0]) << 4) | hex(p[1]));
+      p += 3;
+    }
+    memcpy(cfg.sta.bssid, mac, 6);
+    cfg.sta.bssid_set = 1;
+  }
+  const esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+  if (err != ESP_OK) {
+    FWLOGE("[wifi] esp_wifi_set_config failed: %d\n", (int)err);
+  }
+  netCfgApplyWifi();     // 静态 IP 优先于 DHCP，在关联 AP 之前配好
+  esp_wifi_connect();
+  FWLOGI("[wifi] connect #%lu -> %s %s (ALL_CHANNEL_SCAN/BY_SIGNAL, rssi>=%d, backoff %lu ms)\n",
+                (unsigned long)fails, ssid, bssid[0] ? bssid : "(自动选最强)",
+                WIFI_SELECT_MIN_RSSI, (unsigned long)retry);
 }
 
 
@@ -104,10 +172,19 @@ void serviceScan() {
       out += "{\"s\":\"";
       jsonEscapeAppend(out, WiFi.SSID(i).c_str());
       out += "\",\"r\":" + String(WiFi.RSSI(i));
-      out += ",\"e\":" + String(WiFi.encryptionType(i) != WIFI_AUTH_OPEN ? 1 : 0) + "}";
+      out += ",\"e\":" + String(WiFi.encryptionType(i) != WIFI_AUTH_OPEN ? 1 : 0);
+      uint8_t *b = WiFi.BSSID(i);
+      char bs[18] = "";
+      if (b) snprintf(bs, sizeof(bs), "%02X:%02X:%02X:%02X:%02X:%02X",
+                      b[0], b[1], b[2], b[3], b[4], b[5]);
+      out += ",\"b\":\"";
+      jsonEscapeAppend(out, bs);
+      out += "\",\"c\":" + String(WiFi.channel(i)) + "}";
       if (out.length() > (int)sizeof(g_scanJson) - 64) break;
     }
-    out += "]}";
+    out += "],\"saved_ssid\":\"";
+    jsonEscapeAppend(out, g_ssid);
+    out += "\"}";
     strlcpy(g_scanJson, out.c_str(), sizeof(g_scanJson));
     WiFi.scanDelete();
     g_scanInFlight = false;
@@ -143,8 +220,9 @@ void wifiManagerBegin() {
   WiFi.persistent(false);          // 凭据由我们自己在 NVS 管理
   WiFi.setAutoReconnect(false);    // 重连完全由本模块掌控（带退避）
   WiFi.setSleep(false);
-  WiFi.setHostname(FW_HOSTNAME);
+  WiFi.setHostname(netCfgHostname());
   WiFi.mode(WIFI_AP_STA);
+  netCfgApplyWifi();
 
   // 直接读 eFuse：softAP 刚启动时 netif 未就绪，WiFi.macAddress() 会返回全 0
   uint8_t mac[6] = {0};
@@ -188,6 +266,17 @@ void wifiManagerBegin() {
     }
     strlcpy(g_ssid, s.c_str(), sizeof(g_ssid));
     strlcpy(g_pass, q.c_str(), sizeof(g_pass));
+  }
+  {
+    Preferences p;
+    if (p.begin(NVS_NS_WIFI, true)) {
+      String b = p.getString("bssid", "");
+      parseBssid(b.c_str(), g_lockBssid);
+      p.end();
+    }
+    if (g_lockBssid[0]) {
+      FWLOGI("[wifi] 已锁定节点 BSSID=%s\n", g_lockBssid);
+    }
   }
 
   if (g_ssid[0]) {
@@ -247,8 +336,47 @@ void wifiManagerService() {
   if (justConnected) {
     FWLOGI("[wifi] connected, IP=%s, RSSI=%d\n",
                   WiFi.localIP().toString().c_str(), (int)rssi);
+    wifi_ap_record_t ap = {};
+    char bssid[18] = "";
+    uint8_t ch = 0;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+      snprintf(bssid, sizeof(bssid), "%02X:%02X:%02X:%02X:%02X:%02X",
+               ap.bssid[0], ap.bssid[1], ap.bssid[2],
+               ap.bssid[3], ap.bssid[4], ap.bssid[5]);
+      ch = ap.primary;
+      FWLOGI("[wifi] selected BSSID=%s RSSI=%d ch=%u%s\n",
+                    bssid, (int)ap.rssi, (unsigned)ch,
+                    bssidLocked() ? " (locked)" : " (auto/best-signal)");
+    }
+    portENTER_CRITICAL(&s_mux);
+    strlcpy(g_bssid, bssid, sizeof(g_bssid));
+    g_channel = ch;
+    g_weakSince = 0;
+    portEXIT_CRITICAL(&s_mux);
   }
-  if (!now && wasConnected) FWLOGI_LN("[wifi] disconnected -> reconnect");
+  if (!now && wasConnected) {
+    FWLOGI_LN("[wifi] disconnected -> reconnect");
+    portENTER_CRITICAL(&s_mux);
+    g_bssid[0] = '\0';
+    g_channel = 0;
+    g_weakSince = 0;
+    portEXIT_CRITICAL(&s_mux);
+  }
+
+  // 软漫游：未锁定节点、在线但持续弱信号时，按全信道信号排序重选更强 AP
+  if (now && rssi < WIFI_ROAM_RSSI && !bssidLocked() && !g_scanInFlight) {
+    if (!g_weakSince) {
+      g_weakSince = millis();
+    } else if (millis() - g_weakSince >= WIFI_ROAM_HOLD_MS) {
+      g_weakSince = 0;
+      FWLOGI("[wifi] RSSI=%d 持续 %lu ms 低于 %d，重选更强节点\n",
+                    (int)rssi, (unsigned long)WIFI_ROAM_HOLD_MS, WIFI_ROAM_RSSI);
+      attempt();
+      setMsg("信号持续偏弱，正在重选更强的同 SSID 节点");
+    }
+  } else if (now && g_weakSince) {
+    g_weakSince = 0;
+  }
 
   // AP 自动开关：
   //   · STA 连续在线满 60s 才关 AP —— 避免「连上就掉」时反复开关；
@@ -298,6 +426,9 @@ WifiStatus wifiManagerStatus() {
   strlcpy(s.apSsid, g_apSsid, sizeof(s.apSsid));
   s.rssi = g_rssi;
   s.reconnectFails = g_fails;
+  strlcpy(s.bssid, g_bssid, sizeof(s.bssid));
+  strlcpy(s.lockBssid, g_lockBssid, sizeof(s.lockBssid));
+  s.channel = g_channel;
   strlcpy(s.message, g_msg, sizeof(s.message));
   portEXIT_CRITICAL(&s_mux);
   return s;
@@ -326,24 +457,33 @@ bool wifiManagerScanCopy(char *out, size_t cap) {
   return true;
 }
 
-bool wifiManagerSetCredentials(const char *ssid, const char *pass) {
+bool wifiManagerSetCredentials(const char *ssid, const char *pass, const char *bssid) {
   if (!ssid || !ssid[0] || strlen(ssid) > 32) return false;
   if (pass && strlen(pass) > 63) return false;
+  char lock[18] = "";
+  if (bssid && bssid[0] && !parseBssid(bssid, lock)) return false;
 
   Preferences p;
   if (!p.begin(NVS_NS_WIFI, false)) return false;
   p.putString("ssid", ssid);
   p.putString("pass", pass ? pass : "");
+  if (lock[0]) p.putString("bssid", lock);
+  else p.remove("bssid");
   p.end();
 
   portENTER_CRITICAL(&s_mux);
   strlcpy(g_ssid, ssid, sizeof(g_ssid));
   strlcpy(g_pass, pass ? pass : "", sizeof(g_pass));
+  strlcpy(g_lockBssid, lock, sizeof(g_lockBssid));
+  g_bssid[0] = '\0';
+  g_channel = 0;
+  g_weakSince = 0;
   g_fails = 0;
   g_retry = WIFI_RETRY_MIN_MS;
   g_everConnected = false;
-  g_pendingApply = true;           // 由 monitorTask 统一执行 WiFi.begin
-  strlcpy(g_msg, "已保存新 Wi-Fi，正在连接…", sizeof(g_msg));
+  g_pendingApply = true;           // 由 monitorTask 统一执行 attempt()
+  strlcpy(g_msg, lock[0] ? "已保存 Wi-Fi 并锁定节点，正在连接…"
+                         : "已保存新 Wi-Fi，正在连接…", sizeof(g_msg));
   portEXIT_CRITICAL(&s_mux);
   return true;
 }
@@ -353,11 +493,16 @@ void wifiManagerForget() {
   if (p.begin(NVS_NS_WIFI, false)) {
     p.remove("ssid");
     p.remove("pass");
+    p.remove("bssid");
     p.end();
   }
   portENTER_CRITICAL(&s_mux);
   g_ssid[0] = '\0';
   g_pass[0] = '\0';
+  g_lockBssid[0] = '\0';
+  g_bssid[0] = '\0';
+  g_channel = 0;
+  g_weakSince = 0;
   g_connected = false;
   g_everConnected = false;
   g_fails = 0;
@@ -366,3 +511,5 @@ void wifiManagerForget() {
   strlcpy(g_msg, "已清除 Wi-Fi 配置，现在仅 AP 直连可用", sizeof(g_msg));
   portEXIT_CRITICAL(&s_mux);
 }
+
+const char *wifiManagerSavedPass() { return g_pass; }

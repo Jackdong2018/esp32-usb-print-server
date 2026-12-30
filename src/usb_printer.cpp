@@ -1,5 +1,6 @@
 #include "usb_printer.h"
 #include "config.h"
+#include "device_quirks.h"
 #include "printer_identity.h"
 #include "sysmon.h"
 
@@ -172,6 +173,9 @@ void openDevice(uint8_t addr) {
   s_pendingClose = false;
   s_pendingAddr = 0;
   portEXIT_CRITICAL(&s_mux);
+
+  // 按 VID/PID 选中机型策略；必须在 GET_DEVICE_ID 身份发布之前完成
+  deviceQuirksSelect(dd->idVendor, dd->idProduct);
 
   char m[120];
   snprintf(m, sizeof(m), "打印机就绪 VID:%04X PID:%04X 接口%d OUT:0x%02X IN:0x%02X",
@@ -377,7 +381,8 @@ void portStatusCb(usb_transfer_t *t) {
 
 void servicePortStatus() {
   if (s_portInFlight || !s_portXfer) return;
-  if (millis() - s_portLast < 2000) return;
+  if (!deviceQuirksPollPortStatus()) return;
+  if (millis() - s_portLast < deviceQuirksPortPollMs()) return;
   s_portLast = millis();
 
   usb_device_handle_t dev;
@@ -780,7 +785,7 @@ size_t usbPrinterWait(size_t *submitted) {
   for (;;) {
     if (s.done) break;
     if (flag(s_devGone)) break;
-    if (millis() - start >= USB_XFER_TIMEOUT_MS) {
+    if (millis() - start >= deviceQuirksXferTimeoutMs()) {
       recoverTimeout(s.t->device_handle, s.t->bEndpointAddress);
       timedOut = true;
       break;
