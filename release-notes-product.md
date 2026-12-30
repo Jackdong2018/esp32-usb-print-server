@@ -36,6 +36,8 @@ esp32:esp32:esp32s3:USBMode=default,UploadMode=default,PartitionScheme=min_spiff
 | `PrintSrvQuirks-v1.5.1-product.partitions.bin` | 双 OTA 分区表，刷 `0x8000` |
 
 首次刷入或换过分区表时三个都要刷；后续 OTA/升级只需 app 镜像。
+若要把固件作为 GitHub Release 附件发布，可在本地执行
+`powershell -ExecutionPolicy Bypass -File scripts\publish_release_fork.ps1 -Token <PAT>`。
 
 ```
 esptool.exe --chip esp32s3 --port COM3 --baud 460800 write_flash ^
