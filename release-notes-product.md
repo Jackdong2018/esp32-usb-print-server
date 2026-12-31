@@ -1,9 +1,9 @@
-# 产品化分支发布说明（v1.5.1-product）
+# 产品化分支发布说明（v1.5.5-product）
 
 本分支基于 [forchen86/esp32-usb-print-server](https://github.com/forchen86/esp32-usb-print-server)
-v1.5.1（MIT License，Copyright (c) 2026 forchen86）二次开发，目标是把 ESP32-S3 USB
-打印服务器做成可批量适配多机型的「傻瓜式」产品。上游 LICENSE 与 THIRD-PARTY-NOTICES.md
-一并保留。
+v1.5.1（MIT License，Copyright (c) 2026 forchen86）二次开发，并于 2026-12-31 合并吸收上游
+v1.5.5，目标是把 ESP32-S3 USB 打印服务器做成可批量适配多机型的「傻瓜式」产品。上游
+LICENSE 与 THIRD-PARTY-NOTICES.md 一并保留。
 
 ## 编译配置（务必一致，否则固件行为不同）
 
@@ -19,7 +19,8 @@ esp32:esp32:esp32s3:USBMode=default,UploadMode=default,PartitionScheme=min_spiff
   板型（如 `esp32s3usbotg`），Wi-Fi/LwIP 会挤爆 327KB 内部 RAM 并反复重启。
 - `PartitionScheme=min_spiffs`：两个 1.9MB app 槽，WebOTA 才有备用分区。
 - `FlashSize=16M`：与 N16R8 的 16MB Flash 一致。
-- `src/config.h` 里 `BOOT_PIN=0`、`STATUS_LED_PIN=48`、`HAS_NEOPIXEL=0`。
+- `src/config.h` 里 `BOOT_PIN=0`、`STATUS_LED_PIN=48`、`HAS_NEOPIXEL=0`、
+  `FW_VERSION="1.5.5-product"`。
 
 可复现构建脚本：`scripts/build_arduino_cli.sh`。PlatformIO 用户也可直接用
 `platformio.ini`（`board = esp32-s3-devkitc1-n16r8`，已启用 OPI PSRAM），但需自行
@@ -31,9 +32,9 @@ esp32:esp32:esp32s3:USBMode=default,UploadMode=default,PartitionScheme=min_spiff
 
 | 文件 | 用途 |
 | --- | --- |
-| `PrintSrvQuirks-v1.5.1-product.bin` | app 镜像，1,142,768 B，刷 `0x10000` |
-| `PrintSrvQuirks-v1.5.1-product.bootloader.bin` | bootloader，刷 `0x0` |
-| `PrintSrvQuirks-v1.5.1-product.partitions.bin` | 双 OTA 分区表，刷 `0x8000` |
+| `PrintSrvQuirks-v1.5.5-product.bin` | app 镜像，1,144,112 B，刷 `0x10000` |
+| `PrintSrvQuirks-v1.5.5-product.bootloader.bin` | bootloader，19,984 B，刷 `0x0` |
+| `PrintSrvQuirks-v1.5.5-product.partitions.bin` | 双 OTA 分区表，3,072 B，刷 `0x8000` |
 
 首次刷入或换过分区表时三个都要刷；后续 OTA/升级只需 app 镜像。
 若要把固件作为 GitHub Release 附件发布，可在本地执行
@@ -41,16 +42,42 @@ esp32:esp32:esp32s3:USBMode=default,UploadMode=default,PartitionScheme=min_spiff
 
 ```
 esptool.exe --chip esp32s3 --port COM3 --baud 460800 write_flash ^
-  0x0 PrintSrvQuirks-v1.5.1-product.bootloader.bin ^
-  0x8000 PrintSrvQuirks-v1.5.1-product.partitions.bin ^
-  0x10000 PrintSrvQuirks-v1.5.1-product.bin
+  0x0 PrintSrvQuirks-v1.5.5-product.bootloader.bin ^
+  0x8000 PrintSrvQuirks-v1.5.5-product.partitions.bin ^
+  0x10000 PrintSrvQuirks-v1.5.5-product.bin
 ```
+
+只升级 app 时只写 `0x10000 PrintSrvQuirks-v1.5.5-product.bin`，NVS 里的 Wi-Fi 与配置保留。
+
+SHA-256：
+
+```
+fccca2992c7f799c00fefd69e31bd33426b090a60da3ce41ae036640a6a42db4  PrintSrvQuirks-v1.5.5-product.bin
+b41be55ae9a52aeeb21645c51b86c14027f84c2c91bf67bee6aa0e1b15d18e8b  PrintSrvQuirks-v1.5.5-product.bootloader.bin
+0a8b5720e7b77ff11f1462458c3a509dee79224e5279898f26d6a2e3ae0517b7  PrintSrvQuirks-v1.5.5-product.partitions.bin
+```
+
+## 上游 v1.5.5 同步说明
+
+- 合并对象：`upstream/main` @ `d466b45`（含 tag `v1.5.5` @ `fdf6811`），合并提交 `d02b078`。
+- 吸收内容：
+  - 慢速设备（针式/字符机）动态传输参数：`usbPrinterSetSlowMode()` 按机型切换
+    4KB 块 / 45s 超时（常规 16KB / 8s），并通过 `usbPrinterTimeoutMs()` / `usbPrinterChunkMax()` 使用；
+  - 超时复位后 EP0 控制传输竞态修复（`s_ctrlProbe` 守卫，`probeInEndpoint` / `probePortStatus` 重试）；
+  - 最近作业 CRC 结果（`crcIn/crcOut/crcMatch`）经 `/api/status` 暴露到网页；
+  - 新增 `scripts/analyze_prn.py`、`scripts/pcl_selftest.py` 与 `release-notes-v1.5.5.md`。
+- 冲突处理（3 处，均保留两边能力）：
+  1. `net_print.cpp`：`printer_identity.h` 与 `device_quirks.h` 两个 include 并存；
+  2. `usb_printer.cpp::servicePortStatus()`：叠加上游 `s_ctrlProbe` EP0 守卫 + 产品分支
+     `deviceQuirksPollPortStatus()` / `deviceQuirksPortPollMs()`（默认 quirk 2000ms，保持原节奏）；
+  3. `usb_printer.cpp::waitSlot()`：采用上游 `s_xferTimeoutMs`，并让 `usbPrinterSetSlowMode()`
+     融合 `deviceQuirksXferTimeoutMs()`（只放宽、不缩短，避免 quirk 架空 45s 慢速超时）。
 
 ## 本分支包含的功能
 
 - **机型自适应**：`device_quirks` 机型表 + 按 IEEE 1284 Device ID 自动归类
   （ESC/P 喷墨、PostScript、PCL 激光），分别决定 UEL/PJL、PDL 门卫、测试页语言与
-  耗材估算口径；未命中机型回退上游 v1.5.1 通用策略。
+  耗材估算口径；未命中机型沿用通用策略。
 - **Wi-Fi**：全信道扫描 + 按信号排序 + RSSI 门槛、BSSID 锁定、弱信号软漫游、
   断线指数退避重连。
 - **傻瓜式配网**：连上开放热点自动弹配网页（UDP 53 DNS 劫持 + 系统探测 302）、
@@ -67,12 +94,15 @@ esptool.exe --chip esp32s3 --port COM3 --baud 460800 write_flash ^
 
 ## 实机验证（EPSON L1110，VID 04B8:00A8）
 
-- 大作业 `RAW9100 1,283,829 B / 14,975 ms ok`、`errors=0`；测试页 6 次连续
-  `CRC MATCH`、20 秒观察零重启零 PANIC。
-- 强制门户 DNS 答 `192.168.4.1`、门户探测 302、`/api/scan` 返回同 SSID 三节点、
-  首次配网门禁 403，均通过。
+- v1.5.1 产品版：大作业 `RAW9100 1,283,829 B / 14,975 ms ok`、`errors=0`；测试页 6 次
+  连续 `CRC MATCH`、20 秒观察零重启零 PANIC；强制门户 DNS 答 `192.168.4.1`、
+  门户探测 302、`/api/scan` 返回同 SSID 三节点、首次配网门禁 403。
 - 修复的两处稳定性问题：① PSRAM 未启用导致内部堆耗尽与 20s 重启循环；
   ② `test_page` 任务栈溢出导致 `xTaskRemoveFromEventList` PANIC。
+- v1.5.5-product（合并后，COM3 `0x10000`，boot #168）：启动横幅 `USB Print Server
+  v1.5.5-product`、PSRAM left 8,114,436 B、quirk 命中 L1110、WSD ready、Wi-Fi connected
+  `192.168.0.125` RSSI -29、`/api/status` 401（鉴权生效）、配置保留。
+  **待验证**：合并后尚未做 L1110 实际打印回归，请用户打印一页确认。
 
 ## 已知边界
 
@@ -81,6 +111,6 @@ esptool.exe --chip esp32s3 --port COM3 --baud 460800 write_flash ^
 - L1110 为墨仓式，无硬件墨量传感器，WebUI 的墨量为用量估算，需目视校准。
 - 手机原生 AirPrint/Mopria 直连仍不支持 ESC/P-R，需要 Linux CUPS 渲染桥
   （参考工作区 `tools/setup_airprint_bridge.sh`）；Android 可用 PrinterShare 直发 9100。
-- 上游已更新到 v1.5.5（慢速针式机传输优化、分析脚本等），本分支基于 v1.5.1；
-  后续合并上游时需处理 `config.h`、`net_print.cpp`、`printer_identity.cpp`、
-  `usb_printer.cpp`、`web_ui.cpp` 的重叠改动。
+- 上游 v1.5.5 已吸收完成，本产品分支相对 `upstream/main` 无落后；后续同步上游时
+  仍可能需要处理 `config.h`、`net_print.cpp`、`printer_identity.cpp`、`usb_printer.cpp`、
+  `web_ui.cpp` 的重叠改动。

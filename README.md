@@ -5,8 +5,8 @@
 [![platform](https://img.shields.io/badge/platform-ESP32--S3-informational)](https://github.com/Jackdong2018/esp32-usb-print-server)
 
 **直接下载固件** → [Releases](https://github.com/Jackdong2018/esp32-usb-print-server/releases/latest)
-· `merged.bin` 整片烧 `0x0`（含 bootloader/分区表）
-· `firmware.bin` 只升级写 `0x10000`（保留 Wi-Fi 与双面配置）
+· `PrintSrvQuirks-v1.5.5-product.bin` 只升级写 `0x10000`（保留 Wi-Fi 与双面配置）
+· `PrintSrvQuirks-v1.5.5-product.bootloader.bin`（`0x0`）与 `.partitions.bin`（`0x8000`）——首次刷入或换分区表时使用
 
 把**任意 USB 接口的打印机**变成 **Wi-Fi 无线打印机**，电脑、手机都能打印。它提供两种接入方式：**RAW 9100**（最通用）和 **IPP 631**（免驱，iPhone / Mac 直接用）。
 

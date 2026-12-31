@@ -3,7 +3,7 @@
 # Token 需 repo 权限；用完建议立即在 GitHub 设置里撤销。
 param(
   [Parameter(Mandatory=$true)][string]$Token,
-  [string]$Version = "v1.5.1-product",
+  [string]$Version = "v1.5.5-product",
   [string]$NotesFile = "release-notes-product.md",
   [string]$Repo = "Jackdong2018/esp32-usb-print-server"
 )
@@ -25,9 +25,9 @@ try {
 
 $up = "https://uploads.github.com/repos/$Repo/releases/$($rel.id)/assets"
 $files = @(
-  "firmware/release/PrintSrvQuirks-v1.5.1-product.bin",
-  "firmware/release/PrintSrvQuirks-v1.5.1-product.bootloader.bin",
-  "firmware/release/PrintSrvQuirks-v1.5.1-product.partitions.bin",
+  "firmware/release/PrintSrvQuirks-v1.5.5-product.bin",
+  "firmware/release/PrintSrvQuirks-v1.5.5-product.bootloader.bin",
+  "firmware/release/PrintSrvQuirks-v1.5.5-product.partitions.bin",
   "firmware/release/SHA256SUMS-product.txt"
 )
 foreach ($f in $files) {
