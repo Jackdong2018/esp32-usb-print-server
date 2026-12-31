@@ -44,6 +44,14 @@ struct NetPrintStatus {
   bool     lastAborted;
   char     lastWhy[40];
   uint32_t lastAtSec;
+  // 内容完整性：同一次作业「收到」与「送进 USB」的 Adler-32 对照。
+  // crcSet=false 表示还没有可比对的作业；crcMatch=true 表示逐字节一致。
+  uint32_t lastCrcIn;
+  uint32_t lastCrcOut;
+  uint32_t lastCrcInBytes;
+  uint32_t lastCrcOutBytes;
+  bool     lastCrcSet;
+  bool     lastCrcMatch;
 };
 
 // 最近一次作业的结果（Web 与 IPP 回执共用）
@@ -56,6 +64,11 @@ struct LastJobInfo {
   bool     aborted;        // 失败/被中止（USB 出错或客户端断开）
   char     why[40];
   uint32_t atSec;          // 结束时刻（millis/1000）
+  // 内容完整性对照（Adler-32）：收到 vs 送进 USB
+  uint32_t crcIn, crcOut;
+  uint32_t crcInBytes, crcOutBytes;
+  bool     crcSet;         // false = 本次开机还没有可比对的作业
+  bool     crcMatch;
 };
 
 void           netPrintBegin();

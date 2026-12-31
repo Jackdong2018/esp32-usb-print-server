@@ -34,6 +34,11 @@ uint32_t         usbPrinterBufCorrupt();
 // 约束：调用方在 wait 返回前，绝不能覆盖/回收已 submit 的那段内存。
 uint8_t          usbPrinterPending();                 // 在飞块数
 uint8_t          usbPrinterRoom();                    // 还能排几块
+// 慢速设备（针式机等）：true = 改用 USB_SLOW_XFER_SIZE / USB_SLOW_TIMEOUT_MS。
+// 由作业开始时按 printerIdIsSlowDevice() 设置，空闲时无副作用。
+void             usbPrinterSetSlowMode(bool slow);
+size_t           usbPrinterChunkMax();                // 当前单块上限（常规 16KB / 慢速 4KB）
+uint32_t         usbPrinterTimeoutMs();               // 当前单块超时（常规 8s / 慢速 45s）
 bool             usbPrinterSubmit(const uint8_t *data, size_t len);
 // 返回实际送入 USB 的字节数；*submitted 返回该块的提交长度（短包时两者不等，
 // 调用方只提交 actual，剩余字节下次重发）。0 = 失败。

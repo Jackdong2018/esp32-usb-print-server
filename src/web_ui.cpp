@@ -776,7 +776,13 @@ void handleStatus() {
   jStr(o, lj.why);
   jAppend(o, ",\"src\":");
   jStr(o, lj.src);
-  jAppend(o, ",\"at\":%lu}", (unsigned long)lj.atSec);
+  jAppend(o, ",\"at\":%lu", (unsigned long)lj.atSec);
+  // 内容完整性：MATCH = 本机逐字节透传（问题在驱动流或打印机侧）；MISMATCH = 本机动过数据
+  jAppend(o, ",\"crc_set\":%s,\"crc_match\":%s,\"crc_in\":\"%08lx\",\"crc_out\":\"%08lx\"",
+          b2s(lj.crcSet), b2s(lj.crcMatch),
+          (unsigned long)lj.crcIn, (unsigned long)lj.crcOut);
+  jAppend(o, ",\"crc_in_bytes\":%lu,\"crc_out_bytes\":%lu}",
+          (unsigned long)lj.crcInBytes, (unsigned long)lj.crcOutBytes);
 
   char hostBuf[48], ipB[16], maskB[16], gwB[16], dnsB[16];
   netCfgStaticGet(ipB, maskB, gwB, dnsB);

@@ -39,6 +39,10 @@ struct XferSlot {
   uint32_t        crcBefore = 0;  // 提交前缓冲区校验（抓在飞期间被改写的竞态）
 };
 XferSlot s_slot[USB_XFER_SLOTS];
+// 运行期可调的传输参数：慢速设备（针式机）用小块 + 长超时，见 config.h。
+// 作业开始时由 usbPrinterSetSlowMode() 设置，只在作业泵里读写，无需加锁。
+size_t   s_xferMax        = USB_XFER_SIZE;
+uint32_t s_xferTimeoutMs  = USB_XFER_TIMEOUT_MS;
 uint8_t  s_submitIdx = 0;       // 下一个要提交的槽
 uint8_t  s_waitIdx = 0;         // 下一个要回收的槽（严格 FIFO）
 uint8_t  s_pending = 0;         // 在飞数量
@@ -365,6 +369,7 @@ void serviceDeviceId() {
 // bulk OUT 会一直 NAK —— 有了这个状态就能提前告诉客户端，而不是干等超时。
 usb_transfer_t *s_portXfer = nullptr;
 volatile bool   s_portInFlight = false;
+volatile bool   s_ctrlProbe = false;   // recoverTimeout 的探测正占用 EP0（阻止轮询抢插）
 uint32_t        s_portLast = 0;
 
 void portStatusCb(usb_transfer_t *t) {
@@ -380,7 +385,8 @@ void portStatusCb(usb_transfer_t *t) {
 }
 
 void servicePortStatus() {
-  if (s_portInFlight || !s_portXfer) return;
+  // s_ctrlProbe：上游 v1.5.5 的 EP0 控制通道竞态守卫
+  if (s_portInFlight || s_ctrlProbe || !s_portXfer) return;
   if (!deviceQuirksPollPortStatus()) return;
   if (millis() - s_portLast < deviceQuirksPortPollMs()) return;
   s_portLast = millis();
@@ -453,11 +459,17 @@ void probeInEndpoint() {
   s_probeActual = 0;
   s_xferWaiter = xTaskGetCurrentTaskHandle();
 
+  // 超时复位后 IN 端点可能还没从 halt/挂起恢复：清一次端点再提交；
+  // 仍失败只记调试日志（这是超时恢复期的次生现象，不影响作业结果）。
   if (usb_host_transfer_submit(t) != ESP_OK) {
-    s_xferWaiter = nullptr;
-    usb_host_transfer_free(t);
-    FWLOGE_LN("[usb] IN 探测提交失败");
-    return;
+    usb_host_endpoint_clear(dev, ep);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    if (usb_host_transfer_submit(t) != ESP_OK) {
+      s_xferWaiter = nullptr;
+      usb_host_transfer_free(t);
+      FWLOGD_LN("[usb] IN 探测提交失败（端点未恢复，忽略）");
+      return;
+    }
   }
   const uint32_t t0 = millis();
   while (!s_probeDone && millis() - t0 < 2500) {
@@ -483,9 +495,22 @@ void probePortStatus() {
   portEXIT_CRITICAL(&s_mux);
   if (!dev) return;
 
+  // 与每 2s 的周期轮询共用 EP0：等它把在飞的控制传输走完再提交，
+  // 否则两个控制传输撞在一起会返回 ESP_ERR_INVALID_STATE。
+  for (int i = 0; i < 50 && s_portInFlight; ++i) {
+    sysMonFeed();
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  if (s_portInFlight) {
+    FWLOGD_LN("[usb] 跳过 PORT_STATUS 探测：控制通道仍被占用");
+    return;
+  }
+  s_ctrlProbe = true;              // 探测期间禁止周期轮询抢插
+
   usb_transfer_t *t = nullptr;
   const size_t dataLen = 1;
   if (usb_host_transfer_alloc(sizeof(usb_setup_packet_t) + dataLen, 0, &t) != ESP_OK || !t) {
+    s_ctrlProbe = false;
     return;
   }
   usb_setup_packet_t *setup = reinterpret_cast<usb_setup_packet_t *>(t->data_buffer);
@@ -509,7 +534,8 @@ void probePortStatus() {
   if (usb_host_transfer_submit_control(s_client, t) != ESP_OK) {
     s_xferWaiter = nullptr;
     usb_host_transfer_free(t);
-    FWLOGE_LN("[usb] GET_PORT_STATUS 提交失败");
+    s_ctrlProbe = false;
+    FWLOGE_LN("[usb] GET_PORT_STATUS 探测提交失败");
     return;
   }
   const uint32_t t0 = millis();
@@ -526,6 +552,7 @@ void probePortStatus() {
     FWLOGE("[usb] PORT_STATUS 读取失败 status=%d\n", (int)s_probeStatus);
   }
   usb_host_transfer_free(t);
+  s_ctrlProbe = false;
 }
 
 void recoverTimeout(usb_device_handle_t dev, uint8_t ep) {
@@ -716,8 +743,25 @@ uint32_t usbPrinterBufCorrupt() { return s_bufCorrupt; }
 uint8_t usbPrinterPending() { return s_pending; }
 uint8_t usbPrinterRoom() { return (uint8_t)(USB_XFER_SLOTS - s_pending); }
 
+void usbPrinterSetSlowMode(bool slow) {
+  const size_t   sz = slow ? (size_t)USB_SLOW_XFER_SIZE : (size_t)USB_XFER_SIZE;
+  uint32_t to = slow ? (uint32_t)USB_SLOW_TIMEOUT_MS : (uint32_t)USB_XFER_TIMEOUT_MS;
+  // 机型 quirk 可以放宽单块超时，但不允许缩短上游为慢速设备设定的安全值，
+  // 避免 quirk 表把 v1.5.5 的 45s 慢速超时架空。
+  const uint32_t qto = deviceQuirksXferTimeoutMs();
+  if (qto > to) to = qto;
+  if (s_xferMax == sz && s_xferTimeoutMs == to) return;
+  s_xferMax = sz;
+  s_xferTimeoutMs = to;
+  FWLOGI("[usb] 传输模式 -> %s（块 %u B，单块超时 %lu ms）\n",
+                slow ? "慢速设备" : "常规", (unsigned)sz, (unsigned long)to);
+}
+
+size_t usbPrinterChunkMax() { return s_xferMax; }
+uint32_t usbPrinterTimeoutMs() { return s_xferTimeoutMs; }
+
 bool usbPrinterSubmit(const uint8_t *data, size_t len) {
-  if (!data || !len || len > USB_XFER_SIZE) return false;
+  if (!data || !len || len > s_xferMax) return false;
   if (s_pending >= USB_XFER_SLOTS) return false;
   XferSlot &s = s_slot[s_submitIdx];
   if (!s.t || s.inFlight) return false;
@@ -785,7 +829,8 @@ size_t usbPrinterWait(size_t *submitted) {
   for (;;) {
     if (s.done) break;
     if (flag(s_devGone)) break;
-    if (millis() - start >= deviceQuirksXferTimeoutMs()) {
+    // 上游 v1.5.5 动态超时：慢速针式机 45s / 常规 8s，机型 quirk 见 usbPrinterSetSlowMode()
+    if (millis() - start >= s_xferTimeoutMs) {
       recoverTimeout(s.t->device_handle, s.t->bEndpointAddress);
       timedOut = true;
       break;

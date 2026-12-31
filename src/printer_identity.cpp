@@ -423,3 +423,40 @@ bool printerIdGuessed()            { return s_id.guessed; }
 bool printerIdSupportsDuplex()     { return s_id.duplex; }
 const char *printerIdDuplexEvidence() { return s_id.dupEvidence; }
 bool printerIdSupportsPjl()        { return s_id.pjl; }
+
+// 慢速设备：CMD 里出现字符/针式类命令集，且没有出现页式语言（PCL/PS/PDF/URF/PWG）。
+// 注意不能用 s_id.pdl 判定 —— 未知 CMD（如 DPK720 的 XPP,XL）会走保守回退，被填上
+// PDF/PCL，看起来像页式机。必须直接看 CMD 原文。
+bool printerIdIsSlowDevice() {
+  if (!s_id.commands[0]) return false;
+  char tmp[256];
+  strlcpy(tmp, s_id.commands, sizeof(tmp));
+  bool slow = false;
+  char *save = nullptr;
+  for (char *tok = strtok_r(tmp, ",; \t", &save); tok;
+       tok = strtok_r(nullptr, ",; \t", &save)) {
+    char up[24];
+    size_t k = 0;
+    for (const char *p = tok; *p && k < sizeof(up) - 1; ++p) {
+      up[k++] = (char)toupper((unsigned char)*p);
+    }
+    up[k] = '\0';
+    if (!k) continue;
+    // 页式语言：吃得快，走常规通道（PCL XL 的 "XL" 不能被当成富士通 XL）
+    if (!strcmp(up, "PCL") || !strcmp(up, "PCLXL") || !strcmp(up, "PCL5") ||
+        !strcmp(up, "PCL5E") || !strcmp(up, "PCL5C") || !strcmp(up, "PCL6") ||
+        !strcmp(up, "POSTSCRIPT") || !strcmp(up, "PS") || !strcmp(up, "PS3") ||
+        !strcmp(up, "PDF") || !strcmp(up, "URF") || !strcmp(up, "URP") ||
+        !strcmp(up, "PWG") || !strcmp(up, "PWGRASTER") || !strcmp(up, "PJL")) {
+      return false;
+    }
+    if (!strcmp(up, "ESCP") || !strcmp(up, "ESCP2") || !strncmp(up, "ESC/P", 5) ||
+        !strcmp(up, "ESCPOS") || !strcmp(up, "ESC/POS") || !strcmp(up, "XPP") ||
+        !strcmp(up, "XL") || !strcmp(up, "ZPL") || !strcmp(up, "ZPL2") ||
+        !strcmp(up, "TSPL") || !strcmp(up, "CPCL") || !strcmp(up, "EPL") ||
+        !strcmp(up, "EPL2") || !strcmp(up, "DPL")) {
+      slow = true;
+    }
+  }
+  return slow;
+}
