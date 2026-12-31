@@ -1,10 +1,10 @@
 # 通用 USB 无线打印服务器（ESP32-S3）
 
-[![release](https://img.shields.io/github/v/release/forchen86/esp32-usb-print-server)](https://github.com/forchen86/esp32-usb-print-server/releases)
-[![license](https://img.shields.io/github/license/forchen86/esp32-usb-print-server)](LICENSE)
-[![platform](https://img.shields.io/badge/platform-ESP32--S3-informational)](https://github.com/forchen86/esp32-usb-print-server)
+[![release](https://img.shields.io/github/v/release/Jackdong2018/esp32-usb-print-server)](https://github.com/Jackdong2018/esp32-usb-print-server/releases)
+[![license](https://img.shields.io/github/license/Jackdong2018/esp32-usb-print-server)](LICENSE)
+[![platform](https://img.shields.io/badge/platform-ESP32--S3-informational)](https://github.com/Jackdong2018/esp32-usb-print-server)
 
-**直接下载固件** → [Releases](https://github.com/forchen86/esp32-usb-print-server/releases/latest)
+**直接下载固件** → [Releases](https://github.com/Jackdong2018/esp32-usb-print-server/releases/latest)
 · `merged.bin` 整片烧 `0x0`（含 bootloader/分区表）
 · `firmware.bin` 只升级写 `0x10000`（保留 Wi-Fi 与双面配置）
 
