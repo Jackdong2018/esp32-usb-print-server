@@ -46,6 +46,29 @@ uint32_t s_msgNum = 1;
 // 否则 Windows WSDAPI 会继续用缓存里的旧元数据。
 uint32_t s_metaVer = 30;
 uint32_t s_nextJobId = 1;  // WS-Print 作业号（CreatePrintJob 返回）
+
+// 最近一个 WS-Print 作业的状态：Windows WSDMON 打印时会用 GetActiveJobs 轮询。
+// 8080 服务单任务串行处理且设备同时只跑一个 USB 打印作业，因此只保留最近一条。
+enum WsdJobState : uint8_t {
+  kWsdJobNone = 0,
+  kWsdJobPending,      // CreatePrintJob 已受理，尚未收到文档
+  kWsdJobProcessing,   // 正在接收 SendDocument 并送入打印泵
+  kWsdJobCompleted,    // 最后一份文档已成功送完
+  kWsdJobCanceled,     // 客户端 CancelJob
+  kWsdJobAborted,      // 打印机未就绪 / 作业失败
+};
+
+struct WsdJobInfo {
+  uint32_t    id = 0;
+  WsdJobState state = kWsdJobNone;
+  uint32_t    bytes = 0;
+  uint16_t    docs = 0;
+  char        name[64] = "";
+  char        user[40] = "";
+};
+WsdJobInfo s_job;
+uint16_t s_eventRateSec = 30;  // SetEventRate 下发的状态推送间隔（秒，1..600）
+
 char   s_lastName[40] = "";
 
 // Windows WSDAPI 的 AppSequence 校验（微软官方文档）：
@@ -761,6 +784,48 @@ String wsPrintFault(const char *subcode, const char *reason) {
   return x;
 }
 
+const char *wsdJobStateToken(WsdJobState s) {
+  switch (s) {
+    case kWsdJobPending:    return "Pending";
+    case kWsdJobProcessing: return "Processing";
+    case kWsdJobCompleted:  return "Completed";
+    case kWsdJobCanceled:   return "Canceled";
+    case kWsdJobAborted:    return "Aborted";
+    default:                return "Completed";
+  }
+}
+
+bool wsdJobActive(WsdJobState s) {
+  return s == kWsdJobPending || s == kWsdJobProcessing;
+}
+
+// GetActiveJobsResponse（WS-Print v1.0）：ActiveJobs 里只放未终结的作业
+// （Pending / Processing）。作业已 Completed/Aborted/Canceled 时返回空列表，
+// Windows 由此知道队列里已没有活动作业。
+String buildActiveJobsResponse(const char *relatesTo) {
+  String body;
+  body.reserve(700);
+  body += "<wprt:GetActiveJobsResponse><wprt:ActiveJobs>";
+  if (wsdJobActive(s_job.state)) {
+    body += "<wprt:JobSummary><wprt:JobId>";
+    body += String((unsigned long)s_job.id);
+    body += "</wprt:JobId><wprt:JobState>";
+    body += wsdJobStateToken(s_job.state);
+    body += "</wprt:JobState><wprt:JobStateReasons><wprt:JobStateReason>";
+    body += (s_job.state == kWsdJobPending) ? "JobIncoming" : "JobPrinting";
+    body += "</wprt:JobStateReason></wprt:JobStateReasons><wprt:JobName>";
+    xmlEscape(s_job.name[0] ? s_job.name : "Print Job", body);
+    body += "</wprt:JobName><wprt:JobOriginatingUserName>";
+    xmlEscape(s_job.user, body);
+    body += "</wprt:JobOriginatingUserName><wprt:KOctetsProcessed>";
+    body += String((unsigned long)((s_job.bytes + 1023) / 1024));
+    body += "</wprt:KOctetsProcessed><wprt:MediaSheetsCompleted>0</wprt:MediaSheetsCompleted>";
+    body += "<wprt:NumberOfDocuments>0</wprt:NumberOfDocuments></wprt:JobSummary>";
+  }
+  body += "</wprt:ActiveJobs></wprt:GetActiveJobsResponse>";
+  return wsPrintEnvelope("GetActiveJobsResponse", relatesTo, body.c_str());
+}
+
 // ---- MIME part 流式扫描：把 "\r\n--boundary" 之前的数据吐给调用者 --------
 // 逐字节状态机（模式首字节 \r 无自重叠），绝不预读超过边界，边界之后
 // 的紧跟字节仍留在 body 流里给下一段解析。
@@ -942,8 +1007,13 @@ void wspHandleMultipart(WspConn &c, const char *boundary, const char *srcIp) {
     if (docStarted) { FWLOGI("[wsd] multipart: extra document part ignored\n"); return; }
     docStarted = true;
 
+    const uint32_t jid = (uint32_t)strtoul(jobId, nullptr, 10);
+    const bool isLastDoc = (lastDoc[0] == '\0') || !strcasecmp(lastDoc, "true") ||
+                           !strcmp(lastDoc, "1");
+
     if (!usbPrinterReady()) {
       FWLOGI("[wsd] SendDocument: printer not ready -> fault\n");
+      if (jid && s_job.id == jid) s_job.state = kWsdJobAborted;
       wspDrainBody(c, 1000);
       String f = wsPrintFault("ServerErrorDeviceError", "printer not ready");
       wspSendCounted(c.fd, 500, "Internal Server Error", "application/soap+xml; charset=utf-8",
@@ -952,6 +1022,7 @@ void wspHandleMultipart(WspConn &c, const char *boundary, const char *srcIp) {
     }
     if (netPrintBusy()) {
       FWLOGI("[wsd] SendDocument: busy -> fault\n");
+      if (jid && s_job.id == jid) s_job.state = kWsdJobAborted;
       wspDrainBody(c, 1000);
       String f = wsPrintFault("ServerErrorDeviceBusy", "printer busy");
       wspSendCounted(c.fd, 500, "Internal Server Error", "application/soap+xml; charset=utf-8",
@@ -964,6 +1035,7 @@ void wspHandleMultipart(WspConn &c, const char *boundary, const char *srcIp) {
     WspSendState st;
     st.c = &c;
     strlcpy(st.msgId, msgId, sizeof(st.msgId));
+    if (jid && s_job.id == jid) s_job.state = kWsdJobProcessing;
     netPrintSetJobSource(srcIp);
     FWLOGI("[wsd] SendDocument start job=%s src=%s\n", jobId, srcIp);
     const uint32_t t0 = millis();
@@ -972,6 +1044,16 @@ void wspHandleMultipart(WspConn &c, const char *boundary, const char *srcIp) {
     FWLOGI("[wsd] SendDocument done ok=%d %lu B %lu ms (%s)\n",
            ok ? 1 : 0, (unsigned long)lj.bytes, (unsigned long)(millis() - t0),
            lj.why[0] ? lj.why : "-");
+    if (jid && s_job.id == jid) {
+      s_job.bytes = lj.bytes;
+      if (ok) {
+        if (s_job.docs < 0xFFFF) ++s_job.docs;
+        // 还有后续文档时保持活动态（Processing），否则本次作业完成
+        s_job.state = isLastDoc ? kWsdJobCompleted : kWsdJobProcessing;
+      } else {
+        s_job.state = kWsdJobAborted;
+      }
+    }
     if (!st.replied) {
       if (!ok) {
         String f = wsPrintFault("ServerErrorTemporaryError", "print job failed");
@@ -1243,11 +1325,48 @@ bool wsdHandleSoap(const char *body, size_t len, String &outXml) {
     return true;
   }
   if (strstr(action, "CreatePrintJob") && !strstr(action, "Response")) {
-    outXml = buildCreateJobResponse(msgId, s_nextJobId++);
+    const uint32_t id = s_nextJobId++;
+    s_job.id = id;
+    s_job.state = kWsdJobPending;
+    s_job.bytes = 0;
+    s_job.docs = 0;
+    s_job.name[0] = '\0';
+    s_job.user[0] = '\0';
+    extractTag(s.c_str(), "JobName", s_job.name, sizeof(s_job.name));
+    extractTag(s.c_str(), "JobOriginatingUserName", s_job.user, sizeof(s_job.user));
+    FWLOGI("[wsd] CreatePrintJob id=%lu name=[%s] user=[%s]\n",
+           (unsigned long)id, s_job.name, s_job.user);
+    outXml = buildCreateJobResponse(msgId, id);
+    return true;
+  }
+  if (strstr(action, "GetActiveJobs") && !strstr(action, "Response")) {
+    outXml = buildActiveJobsResponse(msgId);
+    FWLOGI("[wsd] GetActiveJobs -> job=%lu state=%s bytes=%lu\n",
+           (unsigned long)s_job.id, wsdJobStateToken(s_job.state),
+           (unsigned long)s_job.bytes);
     return true;
   }
   if (strstr(action, "CancelJob") && !strstr(action, "Response")) {
+    char jobId[24] = "";
+    extractTag(s.c_str(), "JobId", jobId, sizeof(jobId));
+    const uint32_t jid = (uint32_t)strtoul(jobId, nullptr, 10);
+    if (s_job.id && (!jid || jid == s_job.id) && wsdJobActive(s_job.state)) {
+      s_job.state = kWsdJobCanceled;
+      FWLOGI("[wsd] CancelJob id=%lu\n", (unsigned long)s_job.id);
+    }
     outXml = wsPrintEnvelope("CancelJobResponse", msgId, "<wprt:CancelJobResponse/>");
+    return true;
+  }
+  if (strstr(action, "SetEventRate") && !strstr(action, "Response")) {
+    // 请求体：<wprt:SetEventRateRequest><wprt:EventRate>N</wprt:EventRate>...
+    // 规范范围 1..600 秒；越界或缺失时回落到默认 30 秒并照常确认，避免 WSDMON 重试。
+    char rate[16] = "";
+    extractTag(s.c_str(), "EventRate", rate, sizeof(rate));
+    const long v = atol(rate);
+    if (v >= 1 && v <= 600) s_eventRateSec = (uint16_t)v;
+    FWLOGI("[wsd] SetEventRate req=%ld accepted=%d\n", v,
+           (v >= 1 && v <= 600) ? 1 : 0);
+    outXml = wsPrintEnvelope("SetEventRateResponse", msgId, "<wprt:SetEventRateResponse/>");
     return true;
   }
   return false;

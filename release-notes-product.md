@@ -32,7 +32,7 @@ esp32:esp32:esp32s3:USBMode=default,UploadMode=default,PartitionScheme=min_spiff
 
 | 文件 | 用途 |
 | --- | --- |
-| `PrintSrvQuirks-v1.5.5-product.bin` | app 镜像，1,160,048 B，刷 `0x10000` |
+| `PrintSrvQuirks-v1.5.5-product.bin` | app 镜像，1,162,336 B，刷 `0x10000` |
 | `PrintSrvQuirks-v1.5.5-product.bootloader.bin` | bootloader，19,984 B，刷 `0x0` |
 | `PrintSrvQuirks-v1.5.5-product.partitions.bin` | 双 OTA 分区表，3,072 B，刷 `0x8000` |
 
@@ -52,7 +52,7 @@ esptool.exe --chip esp32s3 --port COM3 --baud 460800 write_flash ^
 SHA-256：
 
 ```
-7c2a710b05948f545862ad9703dd58687a5645a525521ed3d04a820621c20cc5  PrintSrvQuirks-v1.5.5-product.bin
+57a061ffcf527eb5cad955ee4c9d18f8cfdea89f46bea1fd7b455c1445a4fe00  PrintSrvQuirks-v1.5.5-product.bin
 b41be55ae9a52aeeb21645c51b86c14027f84c2c91bf67bee6aa0e1b15d18e8b  PrintSrvQuirks-v1.5.5-product.bootloader.bin
 0a8b5720e7b77ff11f1462458c3a509dee79224e5279898f26d6a2e3ae0517b7  PrintSrvQuirks-v1.5.5-product.partitions.bin
 ```
@@ -92,7 +92,8 @@ b41be55ae9a52aeeb21645c51b86c14027f84c2c91bf67bee6aa0e1b15d18e8b  PrintSrvQuirks
   跨重启单调递增持久化）+ DPWS 元数据（Hosted 打印服务地址指向 `:8080`、合法
   PnP-X `HardwareId`/`CompatibleId`/`DeviceCategory`）+ WS-Eventing Subscribe/Renew/
   Unsubscribe + WS-Print `GetPrinterElements` / `CreatePrintJob` / `SendDocument`
-  （MTOM multipart/related 边收边送 USB 打印）/ `CancelJob`。Windows 11「添加设备」
+  （MTOM multipart/related 边收边送 USB 打印）/ `CancelJob` / `GetActiveJobs`（Pending/
+  Processing 作业摘要）/ `SetEventRate`（1..600 秒）。Windows 11「添加设备」
   中点选 EPSON L1110 Series 即可直接打印，无需再改 RAW 9100 端口；RAW 9100 / IPP 631
   通路保持不变。
 - **UX**：内联 SVG 打印机插画、渐变卡片、移动端适配、手机打印说明。
@@ -118,7 +119,18 @@ b41be55ae9a52aeeb21645c51b86c14027f84c2c91bf67bee6aa0e1b15d18e8b  PrintSrvQuirks
     out=dfe256b8(12752 B) MATCH`，Windows 打印队列作业状态 `Complete`；
   - 过程中 `sysMonFeed()` 误用于未注册任务产生的 `task_wdt ... task not found`
     日志已通过 `sysMonTaskRegister()` 修正，最终版复测 0 条 WDT 报错。
-  - **待用户确认**：实机纸面输出内容正确（设备侧 CRC 与 Windows 队列均已完成）。
+  - **用户已确认**：`WSD test page` 与 Windows 测试页纸面内容、位置、字体均正常。
+- WSD 补齐 `GetActiveJobs` / `SetEventRate` 后（COM3 `0x10000`，Release 最终版，
+  app 1,162,336 B，SHA-256 `57a061ff...5a4fe00`）：
+  - Windows 11 完整打印流程实测：`GetActiveJobs` → 200（空 `ActiveJobs`）、
+    `SetEventRate`（req=7）→ 200、`Subscribe` → 200、`GetPrinterElements` → 200、
+    `CreatePrintJob`（id=1，name=`document`，user=`jkd`）→ 200、`SendDocument`
+    （12,752 B，`[crc] WSD in=4b3856b5 out=4b3856b5 MATCH`，42 ms）→ 200；
+    作业结束 14 s 后 Windows 再查 `GetActiveJobs`（job=1 state=Completed bytes=12752）
+    → 200 空列表；Windows 队列作业 `Complete, Retained`；
+    日志中再无 `unsupported action`，无 `task_wdt` 报错。
+  - 状态机补测：`CreatePrintJob` 后 `GetActiveJobs` 返回 `Pending / JobIncoming` 摘要，
+    `CancelJob` 后返回空列表；`SetEventRate` 越界值回落默认 30 秒并正常应答。
 
 ## 已知边界
 
