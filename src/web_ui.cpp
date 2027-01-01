@@ -1161,21 +1161,35 @@ static void handleSupply() {
 
 // WSD XAddrs 指向 /wsd/<uuid>；Windows 通过 HTTP POST 发 SOAP Get / GetPrinterElements
 static void handleWsd() {
-  // WebServer::_parseRequest 已把非表单 POST 的原始 body 存进 arg("plain")，
-  // 此时再直接读 web.client() 是空的。
   const String body = web.arg("plain");
-  if (body.length() < 40 || body.length() > 8192) {
+  String bodyAction;
+  {
+    const int a0 = body.indexOf("Action>");
+    if (a0 >= 0) {
+      const int a1 = body.indexOf("</", a0);
+      if (a1 > a0 + 7) bodyAction = body.substring(a0 + 7, a1);
+    }
+  }
+  FWLOGI("[wsd] HTTP %s %s body=%u clen=%u ct=[%s] action=[%s]\n",
+         web.method() == HTTP_POST ? "POST" : "OTHER", web.uri().c_str(),
+         (unsigned)body.length(), (unsigned)web.header("Content-Length").toInt(),
+         web.header("Content-Type").c_str(), bodyAction.c_str());
+  if (body.length() < 40 || body.length() > 262144) {
+    FWLOGI("[wsd] HTTP bad body size %u -> 400\n", (unsigned)body.length());
     web.send(400, "text/plain; charset=utf-8", "bad soap size");
     return;
   }
   String xml;
   if (!wsdHandleSoap(body.c_str(), body.length(), xml)) {
+    FWLOGI("[wsd] HTTP unsupported soap action=[%s] head=[%.300s]\n",
+           bodyAction.c_str(), body.c_str());
     web.send(400, "text/plain; charset=utf-8", "unsupported soap action");
     return;
   }
   noCache();
   web.sendHeader("Connection", "close");
   web.send(200, "application/soap+xml; charset=utf-8", xml);
+  FWLOGI("[wsd] HTTP -> 200 %u B\n", (unsigned)xml.length());
 }
 
 void webUiBegin() {
@@ -1227,8 +1241,8 @@ void webUiBegin() {
   });
   // WebServer 默认不采集任何请求头；必须在 begin() 前启用 Cookie 采集，
   // 否则 web.header("Cookie") 恒为空，登录成功后仍会被判为未登录。
-  static const char *kCollectHeaders[] = {"Cookie", "Content-Length", "SOAPAction"};
-  web.collectHeaders(kCollectHeaders, 3);
+  static const char *kCollectHeaders[] = {"Cookie", "Content-Length", "SOAPAction", "Content-Type"};
+  web.collectHeaders(kCollectHeaders, 4);
   web.begin();
   FWLOGI_LN("[web] UI ready on port 80 (AP + LAN, 管理鉴权已启用)");
 }

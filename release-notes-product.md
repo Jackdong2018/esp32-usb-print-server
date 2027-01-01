@@ -32,7 +32,7 @@ esp32:esp32:esp32s3:USBMode=default,UploadMode=default,PartitionScheme=min_spiff
 
 | 文件 | 用途 |
 | --- | --- |
-| `PrintSrvQuirks-v1.5.5-product.bin` | app 镜像，1,144,112 B，刷 `0x10000` |
+| `PrintSrvQuirks-v1.5.5-product.bin` | app 镜像，1,160,048 B，刷 `0x10000` |
 | `PrintSrvQuirks-v1.5.5-product.bootloader.bin` | bootloader，19,984 B，刷 `0x0` |
 | `PrintSrvQuirks-v1.5.5-product.partitions.bin` | 双 OTA 分区表，3,072 B，刷 `0x8000` |
 
@@ -52,7 +52,7 @@ esptool.exe --chip esp32s3 --port COM3 --baud 460800 write_flash ^
 SHA-256：
 
 ```
-fccca2992c7f799c00fefd69e31bd33426b090a60da3ce41ae036640a6a42db4  PrintSrvQuirks-v1.5.5-product.bin
+7c2a710b05948f545862ad9703dd58687a5645a525521ed3d04a820621c20cc5  PrintSrvQuirks-v1.5.5-product.bin
 b41be55ae9a52aeeb21645c51b86c14027f84c2c91bf67bee6aa0e1b15d18e8b  PrintSrvQuirks-v1.5.5-product.bootloader.bin
 0a8b5720e7b77ff11f1462458c3a509dee79224e5279898f26d6a2e3ae0517b7  PrintSrvQuirks-v1.5.5-product.partitions.bin
 ```
@@ -88,8 +88,13 @@ b41be55ae9a52aeeb21645c51b86c14027f84c2c91bf67bee6aa0e1b15d18e8b  PrintSrvQuirks
   `.local` 主机名 / mDNS 主动 announce、状态 LED、Web 测试页。
 - **耗材与用量**：累计作业/页数/字节 + CMYK 估算进度条，手动目视校准、
   「刚加满墨」重置、清零统计；明确标注为估算值而非硬件读数。
-- **Windows 自动发现**：WSD/DPWS（UDP 3702 Probe/Resolve/Hello、DPWS 元数据、
-  WS-Print GetPrinterElements），只负责被发现与身份描述，打印仍走 RAW 9100。
+- **Windows 自动发现与 WSD 打印**：WS-Discovery（UDP 3702，InstanceId/MessageNumber
+  跨重启单调递增持久化）+ DPWS 元数据（Hosted 打印服务地址指向 `:8080`、合法
+  PnP-X `HardwareId`/`CompatibleId`/`DeviceCategory`）+ WS-Eventing Subscribe/Renew/
+  Unsubscribe + WS-Print `GetPrinterElements` / `CreatePrintJob` / `SendDocument`
+  （MTOM multipart/related 边收边送 USB 打印）/ `CancelJob`。Windows 11「添加设备」
+  中点选 EPSON L1110 Series 即可直接打印，无需再改 RAW 9100 端口；RAW 9100 / IPP 631
+  通路保持不变。
 - **UX**：内联 SVG 打印机插画、渐变卡片、移动端适配、手机打印说明。
 
 ## 实机验证（EPSON L1110，VID 04B8:00A8）
@@ -99,10 +104,21 @@ b41be55ae9a52aeeb21645c51b86c14027f84c2c91bf67bee6aa0e1b15d18e8b  PrintSrvQuirks
   门户探测 302、`/api/scan` 返回同 SSID 三节点、首次配网门禁 403。
 - 修复的两处稳定性问题：① PSRAM 未启用导致内部堆耗尽与 20s 重启循环；
   ② `test_page` 任务栈溢出导致 `xTaskRemoveFromEventList` PANIC。
-- v1.5.5-product（合并后，COM3 `0x10000`，boot #168）：启动横幅 `USB Print Server
+- v1.5.5-product 合并后（COM3 `0x10000`，boot #168）：启动横幅 `USB Print Server
   v1.5.5-product`、PSRAM left 8,114,436 B、quirk 命中 L1110、WSD ready、Wi-Fi connected
-  `192.168.0.125` RSSI -29、`/api/status` 401（鉴权生效）、配置保留。
-  **待验证**：合并后尚未做 L1110 实际打印回归，请用户打印一页确认。
+  `192.168.0.125` RSSI -29、`/api/status` 401（鉴权生效）、配置保留；用户确认 RAW 9100
+  打印正常。
+- WSD 打印修复后（COM3 `0x10000`，同一 NVS 保留）：
+  - Windows 11 扫描并添加 `EPSON L1110 Series`（`Epson ESC/P-R V4 Class Driver`，
+    WSD 端口）成功；
+  - 实机打印流程：`WSPrint :8080` 收到 `Subscribe`（eventing 200）、`GetPrinterElements`
+    （200, 830 B）、`CreatePrintJob`（200, JobId=1）、`SendDocument`
+    （`multipart/related`，SOAP part 1180 B + `application/octet-stream` 文档 part，
+    `LastDocument=true`）→ `netPrintRunJob("WSD")` → `[crc] WSD in=dfe256b8(12752 B)
+    out=dfe256b8(12752 B) MATCH`，Windows 打印队列作业状态 `Complete`；
+  - 过程中 `sysMonFeed()` 误用于未注册任务产生的 `task_wdt ... task not found`
+    日志已通过 `sysMonTaskRegister()` 修正，最终版复测 0 条 WDT 报错。
+  - **待用户确认**：实机纸面输出内容正确（设备侧 CRC 与 Windows 队列均已完成）。
 
 ## 已知边界
 
